@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use relay_gateway::application::publication::{PublicationState, WireSnapshot, WireWorkflow};
 use relay_gateway::lanes::HyperPoolBuilder;
-use relay_gateway::observability::{PublicationState, WireSnapshot, WireWorkflow};
 use relay_gateway::server::GatewayServer;
 use test_harness::post_hyper;
 use workflow_runtime::InMemoryPublisher;
