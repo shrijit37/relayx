@@ -13,12 +13,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use workflow_runtime::context::{GatewayHttpClient, LaneEntry};
+use crate::upstream::{GatewayClient, HyperTransport};
+use workflow_runtime::context::LaneEntry;
+use workflow_runtime::transport::UpstreamTransport;
 
 /// Connection-pool factory — the only place Hyper clients are built.
 pub trait PoolBuilder: Send + Sync {
     /// Build the client (pool) for a lane. The pool key is the lane identity.
-    fn build(&self, lane: &LaneEntry) -> Arc<GatewayHttpClient>;
+    fn build(&self, lane: &LaneEntry) -> Arc<GatewayClient>;
 }
 
 /// Standard builder: a Hyper legacy client with keep-alive pooling,
@@ -39,7 +41,7 @@ impl HyperPoolBuilder {
 }
 
 impl PoolBuilder for HyperPoolBuilder {
-    fn build(&self, _lane: &LaneEntry) -> Arc<GatewayHttpClient> {
+    fn build(&self, _lane: &LaneEntry) -> Arc<GatewayClient> {
         // The pool key is the lane identity itself — the builder settings are
         // global; per-lane differentiation lives in `LanePools` keying.
         Arc::new(
@@ -58,7 +60,9 @@ pub struct LaneSnapshot {
     /// Compiled lane entry.
     pub lane: LaneEntry,
     /// The lane's dedicated client.
-    pub client: Arc<GatewayHttpClient>,
+    pub client: Arc<GatewayClient>,
+    /// Transport port bound to this lane's connection pool.
+    pub transport: Arc<dyn UpstreamTransport>,
 }
 
 /// The per-lane pools for one runtime snapshot, keyed by lane id.
@@ -81,11 +85,14 @@ impl LanePools {
         let mut pools = HashMap::new();
         for (id, lane) in snapshot.lanes().iter() {
             let client = builder.build(lane);
+            let transport: Arc<dyn UpstreamTransport> =
+                Arc::new(HyperTransport::new(client.clone()));
             pools.insert(
                 id.clone(),
                 LaneSnapshot {
                     lane: lane.clone(),
                     client,
+                    transport,
                 },
             );
         }

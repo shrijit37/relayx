@@ -20,12 +20,11 @@ pub mod nodes;
 pub mod publish;
 pub mod runner;
 pub mod snapshot;
+pub mod transport;
 
 pub use capability::Capabilities;
 pub use compiler::{CompileContext, CompileError, compile_workflow};
-pub use context::{
-    AsLaneClient, ExecutionContext, ExecutionMetadata, GatewayHttpClient, gateway_client,
-};
+pub use context::{ExecutionContext, ExecutionMetadata, TokenSink};
 pub use error::{ExtensionError, NodeError, WorkflowError};
 pub use execution::{
     EdgeCondition, ExecEdge, ExecNode, ExecutionPlan, NodeRuntime, PlanClassification,
@@ -38,3 +37,7 @@ pub use nodes::{NodeInput, NodeKind, NodeOutput, RuntimeValue};
 pub use publish::{InMemoryPublisher, SnapshotPublisher, SnapshotReader};
 pub use runner::{build_snapshot, compile_workflow_with_lanes};
 pub use snapshot::{RuntimeSnapshot, RuntimeSnapshotBuilder};
+pub use transport::{
+    AsLaneTransport, TransportError, UpstreamBody, UpstreamRequest, UpstreamResponse,
+    UpstreamTransport,
+};

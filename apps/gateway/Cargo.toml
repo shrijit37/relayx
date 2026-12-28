@@ -37,6 +37,8 @@ protocol-core = { path = "../../crates/protocol-core" }
 workflow-schema = { path = "../../crates/workflow-schema" }
 workflow-runtime = { path = "../../crates/workflow-runtime" }
 arc-swap = "1.9"
+async-trait = "0.1"
+flate2 = "1.1"
 
 [dev-dependencies]
 criterion.workspace = true

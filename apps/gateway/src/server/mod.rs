@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use axum::routing::any;
 use tokio::net::TcpListener;
 
@@ -15,12 +14,7 @@ use workflow_runtime::InMemoryPublisher;
 /// Shared gateway state, immutable after startup.
 pub struct AppState {
     pub config: Arc<ConfigSnapshot>,
-    pub client: Arc<
-        hyper_util::client::legacy::Client<
-            hyper_util::client::legacy::connect::HttpConnector,
-            Body,
-        >,
-    >,
+    pub client: Arc<crate::upstream::GatewayClient>,
     /// Per-request overall timeout deadline.
     pub timeout: Duration,
     /// Runtime publication state: the active compiled snapshot and the
