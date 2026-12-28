@@ -12,6 +12,9 @@
  * reaper: it never deletes rows, never re-runs them, and never touches any
  * non-`running` row.
  *
+ * This module is the scheduling/use-case side; the persistence adapter
+ * (`db/run-reaper.ts`) owns the SQL.
+ *
  * NOTE: There is no per-run heartbeat or lease mechanism yet. The stale
  * threshold is a trade-off — too short risks killing legitimate long-running
  * streams; too long leaves zombie rows. 10 minutes covers the vast majority
@@ -20,30 +23,20 @@
  * should be added when run-history reliability becomes a priority.
  */
 
-import type { Pool } from "pg";
+import type { RunReaper } from "./ports";
 
 export const REAP_STALE_AFTER_MS = 10 * 60 * 1000; // 10 minutes
 
 /**
  * Mark `running` rows older than `staleAfterMs` as failed. Returns the
  * number of rows reclaimed. Never throws — run history must never take the
- * control plane down; a failing reap is logged and skipped.
+ * control plane down; a failing reap is logged and skipped by the scheduler.
  */
 export async function reapStuckRuns(
-  pool: Pool,
+  reaper: RunReaper,
   staleAfterMs = REAP_STALE_AFTER_MS,
 ): Promise<number> {
-  const { rows } = await pool.query<{ count: string }>(
-    `UPDATE runs
-       SET status = 'failed',
-           error = 'terminated by reaper (stale running)',
-           completed_at = now()
-     WHERE status = 'running'
-       AND started_at < now() - ($1::int || ' milliseconds')::interval
-     RETURNING id`,
-    [staleAfterMs],
-  );
-  return rows.length;
+  return reaper.reapStale(staleAfterMs);
 }
 
 /**
@@ -52,13 +45,13 @@ export async function reapStuckRuns(
  * by tests and clean shutdown paths).
  */
 export function startReaper(
-  pool: Pool,
+  reaper: RunReaper,
   opts: { intervalMs?: number; staleAfterMs?: number } = {},
 ): { stop: () => void } {
   const intervalMs = opts.intervalMs ?? 60_000;
   const reap = async () => {
     try {
-      const n = await reapStuckRuns(pool, opts.staleAfterMs);
+      const n = await reapStuckRuns(reaper, opts.staleAfterMs);
       if (n > 0) {
         console.warn(`[reaper] reclaimed ${n} stuck 'running' run(s)`);
       }

@@ -7,7 +7,9 @@
  */
 
 import { createPool, dbConfigFromEnv, migrate } from "../src/db/db";
-import { listActiveWorkflows, nextSnapshotVersion } from "../src/domain/publish";
+import { createPostgresPublicationStore } from "../src/db/publication-store";
+import { createEnvCredentialResolver } from "../src/secrets";
+import type { GatewayResult } from "../src/domain/types";
 import Fastify from "fastify";
 
 export async function freshDb(name: string) {
@@ -42,13 +44,14 @@ export async function freshDb(name: string) {
   };
 }
 
-/** Standard publish-service deps wired to the pool (routes use these too). */
-export function publishDeps(pool: import("pg").Pool, gateway: { validate(p: unknown): any; publish(p: unknown): any }) {
+/** Standard publish-service deps wired to the Postgres adapter + env resolver. */
+export function publishDeps(
+  pool: import("pg").Pool,
+  gateway: { validate(p: unknown): Promise<GatewayResult>; publish(p: unknown): Promise<GatewayResult> },
+) {
   return {
-    pool,
-    getLane: async (id: string) => (await import("../src/db/repositories")).lanes.get(pool, id),
-    listActiveWorkflows: (except?: string[]) => listActiveWorkflows(pool, except),
-    nextSnapshotVersion: () => nextSnapshotVersion(pool),
+    store: createPostgresPublicationStore(pool),
+    credentials: createEnvCredentialResolver(),
     gateway,
   };
 }

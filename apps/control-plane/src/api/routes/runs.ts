@@ -9,20 +9,19 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import type { Pool } from "pg";
-import * as repo from "../../db/repositories";
+import type { RunStore } from "../../domain/ports";
 
-export function registerRunRoutes(app: FastifyInstance, pool: Pool): void {
+export function registerRunRoutes(app: FastifyInstance, runs: RunStore): void {
   app.get("/runs", async (req) => {
     const { workflow_id, project_id } = (req.query ?? {}) as {
       workflow_id?: string;
       project_id?: string;
     };
-    return repo.runs.list(pool, workflow_id, project_id);
+    return runs.list(workflow_id, project_id);
   });
 
   app.get("/runs/:id", async (req, reply) => {
-    const run = await repo.runs.get(pool, (req.params as { id: string }).id);
+    const run = await runs.get((req.params as { id: string }).id);
     if (!run) return reply.code(404).send({ error: "run not found" });
     return run;
   });

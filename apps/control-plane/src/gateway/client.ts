@@ -6,11 +6,9 @@
  * compile + publish; the control plane persists the metadata around it.
  */
 
-export type PlanIdentity = {
-  workflow_id: string;
-  plan_hash: string;
-  version: number;
-};
+import type { GatewayResult, PlanIdentity } from "../domain/types";
+
+export type { GatewayResult, PlanIdentity };
 
 /** The gateway admin API response wire shape. */
 export type GatewayResponse = {
@@ -19,10 +17,6 @@ export type GatewayResponse = {
   snapshot_version?: number;
   workflows?: PlanIdentity[];
 };
-
-export type GatewayResult =
-  | { ok: true; snapshot_version: number; workflows: PlanIdentity[] }
-  | { ok: false; error: string };
 
 /** Raw `/run` success wire shape from the gateway. */
 export type RunResponse = {

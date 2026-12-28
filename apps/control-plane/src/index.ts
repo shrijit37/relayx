@@ -12,10 +12,10 @@
  */
 
 import { buildApp } from "./api/routes";
+import { createControlPlane } from "./composition";
 import { createPool, dbConfigFromEnv, migrate } from "./db/db";
 import { GatewayClient } from "./gateway/client";
-import * as repo from "./db/repositories";
-import { buildCoherentWireNoVersion, allocateSnapshotVersion, listActiveWorkflows, nextSnapshotVersion } from "./domain/publish";
+import { allocateSnapshotVersion, buildCoherentWireNoVersion } from "./domain/publish";
 import { startCatalogSync } from "./models-dev/sync";
 import { startReaper } from "./domain/reaper";
 
@@ -43,20 +43,17 @@ const pool = createPool(dbConfigFromEnv());
 const applied = await migrate(pool);
 if (applied.length > 0) console.log(`[migrate] applied: ${applied.join(", ")}`);
 
+const gateway = new GatewayClient(GATEWAY_ADMIN, GATEWAY_API_KEY);
+const runtime = await createControlPlane({ pool, gateway });
+
 // Start the models.dev catalog sync in the background.
-const catalogSyncHandle = startCatalogSync(pool);
+const catalogSyncHandle = startCatalogSync(runtime.store.catalog);
 
 // Reap crash-stuck `running` runs: a control-plane death mid-run leaves the
 // row `running` forever; the soft reaper marks stale rows failed.
-const reaperHandle = startReaper(pool);
+const reaperHandle = startReaper(runtime.store.reaper);
 
-// Seed one default project so API calls work out of the box.
-await pool.query(
-  "INSERT INTO projects (id, name) VALUES ('proj_default','default') ON CONFLICT (id) DO NOTHING",
-);
-
-const gateway = new GatewayClient(GATEWAY_ADMIN, GATEWAY_API_KEY);
-const app = await buildApp({ pool, gateway });
+const app = await buildApp(runtime.services);
 
 /**
  * Republish the ACTIVE version of every workflow as one coherent bundle.
@@ -68,7 +65,8 @@ const app = await buildApp({ pool, gateway });
  */
 async function rehydrateGateway(label: string): Promise<{ ok: boolean }> {
   try {
-    const activeFlows = await listActiveWorkflows(pool);
+    const publications = runtime.store.publications;
+    const activeFlows = await publications.listActiveWorkflows();
     if (activeFlows.length === 0) {
       console.warn(`[${label}] no active workflows to re-publish`);
       return { ok: true };
@@ -78,14 +76,17 @@ async function rehydrateGateway(label: string): Promise<{ ok: boolean }> {
     // does not burn a version number (review M2).
     const wire = await buildCoherentWireNoVersion(
       activeFlows,
-      (id) => repo.lanes.get(pool, id),
+      (id) => publications.getLane(id),
+      runtime.credentials,
     );
     if ("error" in wire) {
       console.warn(`[${label}] skipped: ${wire.error}`);
       return { ok: false };
     }
     // Allocate the real snapshot version only when we're about to publish.
-    const publishedWire = await allocateSnapshotVersion(wire, () => nextSnapshotVersion(pool));
+    const publishedWire = await allocateSnapshotVersion(wire, () =>
+      publications.nextSnapshotVersion(),
+    );
     const res = await gateway.publish(publishedWire);
     if (res.ok) {
       console.info(

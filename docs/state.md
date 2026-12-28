@@ -15,7 +15,7 @@ Machine-checked counts — the single source of truth for numbers quoted anywher
 | rust_tests_workflow_runtime | 81 |
 | rust_tests_mock_upstream | 4 |
 | web_tests | 38 |
-| control_plane_tests | 51 |
+| control_plane_tests | 55 |
 | page_routes | 15 |
 <!-- END CANONICAL FACTS -->
 ## Status
@@ -32,6 +32,7 @@ Read-only model intelligence from [models.dev](https://models.dev), owned by the
 - **Catalog API** — `GET /catalog/status`, `GET /catalog/models?provider=&capability=&search=`, `GET /catalog/providers`, `GET /catalog/logos/:id.svg` (in-memory cached SVG proxy). Wired into the Fastify app via `registerCatalogRoutes`.
 - **Web model picker** — `useCatalogModels` React Query hook fetches from `/catalog/models`. The Inspector's model field shows live catalog models (name, provider, context window) and stores the bare provider-native model id (the `provider/` prefix is stripped) so the wire request is valid.
 - **Run-history reaper** — `apps/control-plane/src/domain/reaper.ts` marks crash-stuck `running` rows older than 5 minutes as `failed`, so the frontend never polls a zombie row forever.
+- **Dependency boundaries** — control-plane use cases (`domain/publish.ts`, `domain/workflow-service.ts`, `domain/reaper.ts`) depend only on ports (`domain/ports.ts`). All SQL lives in `db/` adapters (`publication-store.ts`, `catalog-store.ts`, `run-reaper.ts`, `repositories.ts`), credentials are resolved through the injected `secrets.ts` adapter, and Fastify route modules in `api/routes/` only validate input and map use-case results to HTTP. Composition happens in `composition.ts`; in-memory domain tests run without Postgres.
 
 **Test count (Phase 7): 48 control-plane integration tests (includes 17 catalog tests), 38 web tests. Full workspace: Rust clippy clean, fmt clean, tsc clean (web + control plane), production build clean.**
 

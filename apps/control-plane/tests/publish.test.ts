@@ -277,7 +277,12 @@ describe("extension collection", () => {
         revision: "target" as const,
       },
     ];
-    const result = await buildCoherentWireNoVersion(flows, async () => null);
+    const { createEnvCredentialResolver } = await import("../src/secrets");
+    const result = await buildCoherentWireNoVersion(
+      flows,
+      async () => null,
+      createEnvCredentialResolver(),
+    );
     if ("error" in result) throw new Error(result.error);
     expect(result.extensions).toBeDefined();
     expect(result.extensions!.length).toBe(1);
