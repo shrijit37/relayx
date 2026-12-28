@@ -42,8 +42,8 @@ mod decode;
 mod encode;
 mod wire;
 
-pub use decode::{decode_request, decode_response};
-pub use encode::{encode_request, encode_response, encode_stream_event};
+pub use decode::{decode_request, decode_response, decode_stream_event};
+pub use encode::{encode_request, encode_response, encode_stream_event, encode_stream_sse};
 pub use wire::*;
 
 use crate::canonical::{Protocol, ProtocolCapabilities};
