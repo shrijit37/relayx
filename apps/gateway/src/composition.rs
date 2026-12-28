@@ -16,6 +16,7 @@ use crate::admin;
 use crate::application::publication::PublicationState;
 use crate::application::run::WorkflowRunner;
 use crate::config::{ConfigSnapshot, ServerConfig};
+use crate::credentials::SharedCredentialProvider;
 use crate::lanes::{HyperPoolBuilder, LanePools};
 use crate::proxy::proxy_handler;
 use crate::state::AppState;
@@ -39,12 +40,13 @@ pub struct GatewayWiring {
 /// endpoint is live (the control plane drives it). Pure-proxy configs simply
 /// never receive a publish; workflow configs become control-plane consumers
 /// with an atomic hot-swap bundle.
-pub fn new_publication_state() -> Arc<PublicationState> {
+pub fn new_publication_state(credentials: SharedCredentialProvider) -> Arc<PublicationState> {
     let pool_builder = HyperPoolBuilder::new(UPSTREAM_IDLE_TIMEOUT, UPSTREAM_MAX_IDLE_PER_HOST);
     Arc::new(PublicationState::new(
         Arc::new(InMemoryPublisher::new()),
         Default::default(),
         Box::new(pool_builder),
+        credentials,
     ))
 }
 
@@ -55,16 +57,25 @@ pub fn compose(
     metrics_handle: PrometheusHandle,
     workflow_snapshot: Option<Arc<RuntimeSnapshot>>,
     publication: Option<Arc<PublicationState>>,
+    credentials: SharedCredentialProvider,
 ) -> GatewayWiring {
+    // Resolve the publication first so its injected credential provider is
+    // authoritative for every gateway-owned transport when an external state
+    // is supplied.
+    let publication = resolve_publication(publication, workflow_snapshot, credentials.clone());
+    let credentials = publication
+        .as_ref()
+        .map(|state| state.credential_provider())
+        .unwrap_or(credentials);
+
     // One shared connection pool for the proxy/workflow bridge; per-lane
     // pools are built separately from each published snapshot's lanes.
     let client: Arc<GatewayClient> = Arc::new(upstream::build_http_client(
         UPSTREAM_IDLE_TIMEOUT,
         UPSTREAM_MAX_IDLE_PER_HOST,
     ));
-    let transport: Arc<dyn UpstreamTransport> = Arc::new(HyperTransport::new(client.clone()));
-
-    let publication = resolve_publication(publication, workflow_snapshot);
+    let transport: Arc<dyn UpstreamTransport> =
+        Arc::new(HyperTransport::new(client.clone(), credentials));
 
     let state = Arc::new(AppState {
         config,
@@ -98,6 +109,7 @@ pub fn compose(
 fn resolve_publication(
     publication: Option<Arc<PublicationState>>,
     workflow_snapshot: Option<Arc<RuntimeSnapshot>>,
+    credentials: SharedCredentialProvider,
 ) -> Option<Arc<PublicationState>> {
     match (publication, workflow_snapshot) {
         (Some(external), _) => Some(external),
@@ -106,8 +118,9 @@ fn resolve_publication(
                 HyperPoolBuilder::new(UPSTREAM_IDLE_TIMEOUT, UPSTREAM_MAX_IDLE_PER_HOST);
             let state = Arc::new(PublicationState::new(
                 Arc::new(InMemoryPublisher::new()),
-                LanePools::build(&snapshot, &pool_builder),
+                LanePools::build(&snapshot, &pool_builder, &credentials),
                 Box::new(pool_builder),
+                credentials,
             ));
             state.publish(snapshot);
             Some(state)

@@ -44,9 +44,9 @@ Client → Gateway (Rust) → Providers (Anthropic, OpenAI, …)
 |--------|--------|--------|
 | Simple proxy p50 overhead | < 1 ms | ~0.105 ms |
 | SSE streaming overhead | low-ms | ~0.022 ms |
-| Rust tests | — | 328 passing |
+| Rust tests | — | 331 passing |
 | Frontend tests | — | 38 passing |
-| Control-plane integration tests | — | 51 passing |
+| Control-plane integration tests | — | 52 passing |
 | Gateway `/run` integration test | — | included (publication_hot_swap) |
 
 ## Quick start

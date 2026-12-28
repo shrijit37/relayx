@@ -35,6 +35,9 @@ pub struct UpstreamRequest {
     pub headers: Vec<(String, String)>,
     /// Encoded request body.
     pub body: Vec<u8>,
+    /// Opaque credential reference for the lane, resolved by the transport
+    /// adapter at the HTTP boundary. Secrets never enter the runtime.
+    pub credential_ref: Option<String>,
 }
 
 /// A response returned by a transport adapter.

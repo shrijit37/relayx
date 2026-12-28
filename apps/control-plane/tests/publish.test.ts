@@ -284,4 +284,49 @@ describe("extension collection", () => {
     expect(result.extensions![0]!.kind).toBe("my-ext");
     expect(result.extensions![0]!.version).toBe(0);
   });
+
+  test("buildCoherentWireNoVersion emits opaque credential_ref, never resolved secrets", async () => {
+    const { buildCoherentWireNoVersion } = await import("../src/domain/publish");
+    const flows = [
+      {
+        id: "wf-cred",
+        version: 1,
+        workflowJson: {
+          nodes: [
+            { id: "in", kind: "input", config: { kind: "input" } },
+            {
+              id: "llm",
+              kind: "llm",
+              config: { kind: "llm", lane_id: "lane-a", model: "gpt-4" },
+            },
+            { id: "out", kind: "output", config: { kind: "output" } },
+          ],
+          edges: [],
+        },
+        revision: "target" as const,
+      },
+    ];
+    const lane = {
+      id: "lane-a",
+      project_id: "proj_default",
+      provider_id: null,
+      endpoint: "https://api.example.com",
+      base_url: "http://127.0.0.1:9001",
+      egress: "direct",
+      policies: [],
+      credential_ref: { ref: "OPENAI_API_KEY", provider: "env" as const },
+      created_at: "",
+      updated_at: "",
+    };
+    const result = await buildCoherentWireNoVersion(
+      flows,
+      async (id) => (id === "lane-a" ? lane : null),
+    );
+    if ("error" in result) throw new Error(result.error);
+    const wireLane = result.workflows[0]!.lanes["lane-a"]!;
+    expect(wireLane.base_url).toBe("http://127.0.0.1:9001");
+    expect(wireLane.credential_ref).toBe("env:OPENAI_API_KEY");
+    expect("authorization" in wireLane).toBe(false);
+    expect(JSON.stringify(wireLane)).not.toContain("Bearer");
+  });
 });

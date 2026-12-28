@@ -33,7 +33,7 @@ pub fn compile_workflow_with_lanes(
         lane_registry.register(LaneEntry {
             id: id.clone(),
             base_url,
-            authorization: None,
+            credential_ref: None,
         });
     }
 
@@ -60,7 +60,7 @@ pub fn build_snapshot(
             lane_registry.register(LaneEntry {
                 id: id.clone(),
                 base_url,
-                authorization: None,
+                credential_ref: None,
             });
         }
     }

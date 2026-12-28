@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use workflow_runtime::{InMemoryPublisher, RuntimeSnapshot, SnapshotReader};
 
+use crate::credentials::SharedCredentialProvider;
 use crate::lanes::{LanePools, PoolBuilder};
 
 /// A consistent (snapshot, pools) pair captured atomically per request.
@@ -36,6 +37,8 @@ pub struct PublicationState {
     /// Active snapshot + its per-lane pools, swapped atomically together.
     bundle: Arc<arc_swap::ArcSwap<PublishedBundle>>,
     pool_builder: Box<dyn PoolBuilder>,
+    /// Gateway-side credential provider injected into per-lane transport pools.
+    credentials: SharedCredentialProvider,
     /// Extension registry for compile-time kind resolution and runtime
     /// execution. Set at startup via [`Self::with_extensions`]; the
     /// compile path reads the current value so a hot-reload is possible
@@ -45,10 +48,14 @@ pub struct PublicationState {
 
 impl PublicationState {
     /// Attach a publisher + pool holder for a run that has a snapshot.
+    ///
+    /// `credentials` authenticates per-lane pools on the HTTP boundary; lane
+    /// entries carry only the opaque reference from the wire snapshot.
     pub fn new(
         publisher: Arc<InMemoryPublisher>,
         lane_pools: LanePools,
         pool_builder: Box<dyn PoolBuilder>,
+        credentials: SharedCredentialProvider,
     ) -> Self {
         let snapshot = publisher.snapshot();
         Self {
@@ -57,8 +64,14 @@ impl PublicationState {
                 pools: Arc::new(lane_pools),
             }))),
             pool_builder,
+            credentials,
             extensions: Arc::new(arc_swap::ArcSwap::from(Arc::new(None))),
         }
+    }
+
+    /// Credential provider shared by this publication state's lane pools.
+    pub fn credential_provider(&self) -> SharedCredentialProvider {
+        self.credentials.clone()
     }
 
     /// Attach an extension registry for compile-time kind resolution and
@@ -78,7 +91,11 @@ impl PublicationState {
     /// The swap replaces snapshot + pools in ONE atomic store, so request
     /// workers can never observe (v1 snapshot, v2 pools) or the reverse.
     pub fn publish(&self, snapshot: Arc<RuntimeSnapshot>) {
-        let pools = Arc::new(LanePools::build(&snapshot, &*self.pool_builder));
+        let pools = Arc::new(LanePools::build(
+            &snapshot,
+            &*self.pool_builder,
+            &self.credentials,
+        ));
         self.bundle.store(Arc::new(PublishedBundle {
             snapshot: Some(snapshot),
             pools,
@@ -103,10 +120,10 @@ impl PublicationState {
 
 /// Snapshot publication payload from the control plane.
 ///
-/// Lanes are keyed by name; the optional `authorization` value (resolved
-/// from a control-plane `credential_ref` at publish time) becomes the
-/// lane's static `Authorization` header at runtime. Never put raw
-/// credentials into workflow JSON — the wire snapshot is the seam.
+/// Lanes are keyed by name and carry only an opaque `credential_ref` (for
+/// example `env:OPENAI_API_KEY`). The gateway's injected credential provider
+/// resolves it inside the HTTP transport adapter, so raw secrets never enter
+/// workflow JSON, the wire snapshot, or runtime lane metadata.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WireSnapshot {
     /// Monotonic snapshot version.
@@ -134,13 +151,14 @@ pub struct WireExtension {
 pub struct WireLane {
     /// Upstream base URL.
     pub base_url: String,
-    /// Resolved `Authorization` header value, if the lane has credentials.
+    /// Opaque credential reference (for example `env:OPENAI_API_KEY`),
+    /// resolved by the gateway's outer credential provider.
     #[serde(default)]
-    pub authorization: Option<String>,
+    pub credential_ref: Option<String>,
 }
 
 /// Modified `WireWorkflow`: `lanes` is now a map of lane name → `WireLane`
-/// so credentials can be carried out of band from the workflow JSON.
+/// so credential references can travel out of band from the workflow JSON.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WireWorkflow {
     /// Workflow id (route `workflow_id`).
@@ -182,7 +200,7 @@ impl PublicationState {
                     lane_registry.register(workflow_runtime::context::LaneEntry {
                         id: name.clone(),
                         base_url,
-                        authorization: lane_cfg.authorization.clone(),
+                        credential_ref: lane_cfg.credential_ref.clone(),
                     });
                 }
             }

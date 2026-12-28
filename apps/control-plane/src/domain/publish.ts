@@ -4,7 +4,7 @@
  * ```text
  * load workflow version
  *   → gather ALL active workflows + the one being published
- *   → resolve every referenced lane record (credential_ref → authorization)
+ *   → map every referenced lane record (opaque credential_ref, never secrets)
  *   → build ONE coherent WireSnapshot (global monotonic snapshot_version)
  *   → gateway /validate (compile-only, deterministic plan hash)
  *   → persist COMPILED + plan_hash
@@ -24,8 +24,8 @@
 
 import type { Pool } from "pg";
 import type { GatewayResult } from "../gateway/client";
-import type { WireSnapshot, WireWorkflow, WireLane } from "./wire";
-import { resolveCredential, type CredentialRef } from "../secrets";
+import { encodeCredentialRef, type WireSnapshot, type WireWorkflow, type WireLane } from "./wire";
+import type { CredentialRef } from "../secrets";
 import * as repo from "../db/repositories";
 
 type LaneRow = repo.LaneRow & { credential_ref: CredentialRef | null };
@@ -75,22 +75,23 @@ export function collectCustomExtensionKinds(workflowJson: Record<string, unknown
   return kinds;
 }
 
-/** Resolve a lane row to the wire lane config, credentials out-of-band. */
-async function toWireLane(lane: LaneRowWithCred): Promise<WireLane> {
+/** Map a lane row to the wire lane config. Only the opaque credential
+ * reference travels on the wire; the gateway resolves it at the HTTP edge. */
+function toWireLane(lane: LaneRowWithCred): WireLane {
   return {
     base_url: lane.base_url,
-    authorization: resolveCredential(lane.credential_ref),
+    credential_ref: encodeCredentialRef(lane.credential_ref),
   };
 }
 
 /**
  * The SINGLE coherent-bundle builder. Given an explicit set of workflows +
  * a lane resolver + a global snapshot-version allocator, builds ONE
- * `WireSnapshot` where every referenced lane has its credential resolved
- * and the snapshot version is global (monotonic across restarts and
- * workflows). Used by `createPublishService` and by the rehydrate boot
- * path (review #1, #2, #9, #10) — no caller re-implements lane/bundle
- * resolution.
+ * `WireSnapshot` where every referenced lane carries only its opaque
+ * credential reference and the snapshot version is global (monotonic across
+ * restarts and workflows). Used by `createPublishService` and by the
+ * rehydrate boot path (review #1, #2, #9, #10) — no caller re-implements
+ * lane/bundle resolution.
  */
 /**
  * Build the wire bundle WITHOUT allocating a snapshot version.
@@ -116,7 +117,7 @@ export async function buildCoherentWireNoVersion(
     for (const id of referenced) {
       const lane = await getLane(id);
       if (!lane) return { error: `workflow '${flow.id}' references unknown lane '${id}'` };
-      flowLanes[id] = await toWireLane(lane);
+      flowLanes[id] = toWireLane(lane);
     }
 
     // Collect custom extension kinds from this workflow's Custom nodes.

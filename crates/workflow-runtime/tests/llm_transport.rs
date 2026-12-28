@@ -172,12 +172,12 @@ fn plan(protocol: &str, stream: bool) -> ExecutionPlan {
     ExecutionPlan::compile(&wf).expect("compile failed")
 }
 
-fn lanes(authorization: Option<&str>) -> Arc<LaneRegistry> {
+fn lanes(credential_ref: Option<&str>) -> Arc<LaneRegistry> {
     let mut registry = LaneRegistry::new();
     registry.register(LaneEntry {
         id: "lane-a".into(),
         base_url: url::Url::parse("http://127.0.0.1:9001").expect("valid url"),
-        authorization: authorization.map(str::to_owned),
+        credential_ref: credential_ref.map(str::to_owned),
     });
     Arc::new(registry)
 }
@@ -199,9 +199,9 @@ fn text_response() -> UpstreamResponse {
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn llm_node_uses_transport_port_and_attaches_lane_headers() {
+async fn llm_node_uses_transport_port_and_propagates_credential_reference() {
     let transport = FakeTransport::new(|_| Ok(text_response()));
-    let ctx_lanes = lanes(Some("Bearer sk-lane"));
+    let ctx_lanes = lanes(Some("env:LANE_API_KEY"));
     let mut ctx = ExecutionContext::new("wf-transport".into(), "run-1".into(), ctx_lanes);
     ctx.upstream_transport = Some(transport.clone());
 
@@ -222,12 +222,16 @@ async fn llm_node_uses_transport_port_and_attaches_lane_headers() {
         Some("application/json")
     );
     assert_eq!(
-        request
+        request.credential_ref.as_deref(),
+        Some("env:LANE_API_KEY"),
+        "the runtime forwards only the opaque credential reference"
+    );
+    assert!(
+        !request
             .headers
             .iter()
-            .find(|(name, _)| name == "authorization")
-            .map(|(_, value)| value.as_str()),
-        Some("Bearer sk-lane")
+            .any(|(name, _)| name == "authorization"),
+        "the runtime must not resolve credentials or attach a bearer token"
     );
     assert!(
         !request

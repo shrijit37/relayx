@@ -7,6 +7,7 @@ pub mod admin;
 pub mod application;
 pub mod composition;
 pub mod config;
+pub mod credentials;
 pub mod errors;
 pub mod execution;
 pub mod lanes;
