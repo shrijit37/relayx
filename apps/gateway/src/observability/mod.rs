@@ -607,7 +607,12 @@ pub fn admin_router_with_publication(
         // proxy client lives on AppState and isn't reachable from the admin
         // router's state type; thread it through if run throughput ever needs
         // connection reuse.
-        let client = workflow_runtime::gateway_client(std::time::Duration::from_secs(90), 64);
+        let client = Arc::new(crate::upstream::build_http_client(
+            std::time::Duration::from_secs(90),
+            64,
+        ));
+        let transport: Arc<dyn workflow_runtime::UpstreamTransport> =
+            Arc::new(crate::upstream::HyperTransport::new(client));
 
         // 120s hard deadline for admin-triggered runs — prevents orphaned
         // workflow executions from running indefinitely.
@@ -628,6 +633,8 @@ pub fn admin_router_with_publication(
             let rid = request_id.clone();
             let bb = body_bytes;
             let extension_registry = publication.current_extensions();
+            let token_sink: Arc<dyn workflow_runtime::TokenSink> =
+                Arc::new(SseTokenSink { tx: tx.clone() });
 
             tokio::spawn(async move {
                 let cancel = tokio_util::sync::CancellationToken::new();
@@ -644,10 +651,10 @@ pub fn admin_router_with_publication(
                         bb,
                         &wf_id,
                         &rid,
-                        client,
+                        transport,
                         None,
                         deadline,
-                        Some(tx.clone()),
+                        Some(token_sink),
                         cancel_run,
                         extension_registry,
                     ) => r,
@@ -738,7 +745,7 @@ pub fn admin_router_with_publication(
             body_bytes,
             &req.workflow_id,
             &request_id,
-            client,
+            transport,
             None,
             deadline,
             None,
@@ -806,4 +813,63 @@ pub fn admin_router_with_publication(
             publication,
             api_key,
         })
+}
+
+/// Forwards canonical token deltas as SSE `token` events on the admin run
+/// stream. The runtime emits deltas; the gateway owns the wire framing.
+struct SseTokenSink {
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+}
+
+#[async_trait::async_trait]
+impl workflow_runtime::TokenSink for SseTokenSink {
+    async fn emit_token(&self, delta: &str) {
+        let wire = format_token_event(delta);
+        let _ = self.tx.send(bytes::Bytes::from(wire)).await;
+    }
+}
+
+/// Format one token delta as an SSE `token` event.
+///
+/// Inlines the SSE wire format directly: pre-formatting avoids a
+/// `serde_json::json!` + `to_string()` + `Bytes` allocation per token.
+fn format_token_event(delta: &str) -> Vec<u8> {
+    // Worst case: every byte is escaped (\u00XX) → 6 bytes, plus
+    // the fixed SSE framing overhead of ~30 bytes.
+    let mut wire = Vec::with_capacity(delta.len() * 6 + 32);
+    wire.extend_from_slice(b"event: token\ndata: {\"delta\":\"");
+    for byte in delta.bytes() {
+        match byte {
+            b'"' => wire.extend_from_slice(b"\\\""),
+            b'\\' => wire.extend_from_slice(b"\\\\"),
+            b'\n' => wire.extend_from_slice(b"\\n"),
+            b'\r' => wire.extend_from_slice(b"\\r"),
+            b'\t' => wire.extend_from_slice(b"\\t"),
+            b if b < 0x20 => {
+                // Control characters: \u00XX (4 hex digits, no ambiguity).
+                wire.extend_from_slice(format!("\\u{:04x}", b).as_bytes());
+            }
+            b => wire.push(b),
+        }
+    }
+    wire.extend_from_slice(b"\"}\n\n");
+    wire
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_token_event;
+
+    #[test]
+    fn token_event_escapes_json_and_control_chars() {
+        let wire = format_token_event("a\"b\\c\nd\te\x01");
+        let rendered = match String::from_utf8(wire) {
+            Ok(s) => s,
+            Err(e) => panic!("formatted token event is not utf8: {e}"),
+        };
+        assert_eq!(
+            rendered,
+            "event: token\ndata: {\"delta\":\"a\\\"b\\\\c\\nd\\te\\u0001\"}\n\n"
+        );
+    }
 }

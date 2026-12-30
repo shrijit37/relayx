@@ -36,8 +36,8 @@ pub async fn execute(
                 continue;
             }
 
-            if ctx.upstream_client.is_none() {
-                last_error = Some(NodeError::Internal("no upstream client".into()));
+            if ctx.upstream_transport.is_none() && ctx.lane_transports.is_none() {
+                last_error = Some(NodeError::Internal("no upstream transport".into()));
                 continue;
             }
 

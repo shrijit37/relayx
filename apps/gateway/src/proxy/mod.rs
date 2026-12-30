@@ -30,14 +30,19 @@ impl CurrentSnapshot for AppState {
     }
 }
 
-/// Extension: per-lane client for a lane name.
+/// Extension: per-lane transport for a lane name.
 ///
 /// The data plane knows which pool belongs to which lane; the runtime calls
-/// this through `ExecutionContext::lane_clients` (via `AsLaneClient`).
-impl workflow_runtime::AsLaneClient for AppState {
-    fn client_for_lane(&self, lane_id: &str) -> Option<Arc<crate::execution::GatewayClient>> {
+/// this through `ExecutionContext::lane_transports` (via `AsLaneTransport`).
+impl workflow_runtime::AsLaneTransport for AppState {
+    fn transport_for_lane(
+        &self,
+        lane_id: &str,
+    ) -> Option<Arc<dyn workflow_runtime::UpstreamTransport>> {
         let pools = self.publication.as_ref()?.pools();
-        pools.get(lane_id).map(|snapshot| snapshot.client.clone())
+        pools
+            .get(lane_id)
+            .map(|snapshot| snapshot.transport.clone())
     }
 }
 
@@ -506,13 +511,16 @@ async fn workflow_route_request(
         .as_ref()
         .and_then(|p| p.current_extensions());
 
+    let transport: Arc<dyn workflow_runtime::UpstreamTransport> =
+        Arc::new(crate::upstream::HyperTransport::new(state.client.clone()));
+
     crate::execution::execute_workflow(
         &snapshot,
         plan,
         body_bytes,
         workflow_id,
         request_id,
-        state.client.clone(),
+        transport,
         Some(state.clone()),
         deadline,
         None,

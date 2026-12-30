@@ -6,26 +6,7 @@ use std::time::Duration;
 use crate::extension::ExtensionRegistry;
 use crate::nodes::RuntimeValue;
 use crate::snapshot::RuntimeSnapshot;
-
-/// Type alias for the gateway's shared HTTP client.
-pub type GatewayHttpClient = hyper_util::client::legacy::Client<
-    hyper_util::client::legacy::connect::HttpConnector,
-    axum::body::Body,
->;
-
-/// Build a gateway HTTP client with keep-alive pooling and a bounded idle
-/// pool. This is the single constructor for the plain upstream client —
-/// the gateway's per-lane layer wraps it with `retry_canceled_requests`
-/// off. Callers wanting the identical default client (admin `/run`,
-/// workflow-runtime tests) use this instead of hand-rolling a builder.
-pub fn gateway_client(idle_timeout: Duration, max_idle: usize) -> Arc<GatewayHttpClient> {
-    Arc::new(
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-            .pool_idle_timeout(idle_timeout)
-            .pool_max_idle_per_host(max_idle)
-            .build(hyper_util::client::legacy::connect::HttpConnector::new()),
-    )
-}
+use crate::transport::{AsLaneTransport, UpstreamTransport};
 
 /// Runtime context passed to every node during execution.
 ///
@@ -46,14 +27,14 @@ pub struct ExecutionContext {
     pub default_timeout: Duration,
     /// Lane registry for LLM nodes to resolve provider connections.
     pub lane_registry: Arc<LaneRegistry>,
-    /// HTTP client for upstream provider calls.
-    pub upstream_client: Option<Arc<GatewayHttpClient>>,
+    /// Transport adapter for upstream provider calls.
+    pub upstream_transport: Option<Arc<dyn UpstreamTransport>>,
     /// MCP tool executor — if provided, MCP nodes call real tools.
     pub mcp_executor: Option<Arc<dyn McpToolExecutor>>,
     /// Skill loader — if provided, Skill nodes load real skills.
     pub skill_loader: Option<Arc<dyn SkillLoader>>,
-    /// The "lane-aware" client resolver: hands back a client per lane name.
-    pub lane_clients: Option<Arc<dyn AsLaneClient>>,
+    /// The "lane-aware" transport resolver: hands back a transport per lane.
+    pub lane_transports: Option<Arc<dyn AsLaneTransport>>,
     /// Execution metadata (snapshot version, plan hash) for observability.
     pub metadata: ExecutionMetadata,
     /// Snapshot/plan metadata exposed as capability context.
@@ -62,10 +43,10 @@ pub struct ExecutionContext {
     pub reporter: Arc<dyn crate::milestone::MilestoneReporter>,
     /// Extension registry — maps custom node kinds to validator + executor.
     pub extension_registry: Option<Arc<ExtensionRegistry>>,
-    /// Optional SSE wire-bytes sender for token-level streaming.
-    /// When present, LLM nodes send formatted SSE token deltas through
-    /// this channel as they arrive from upstream providers.
-    pub token_sender: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
+    /// Optional sink that receives canonical text deltas for token-level
+    /// streaming. Wire formatting (SSE framing/escaping) belongs to the
+    /// outer adapter.
+    pub token_sink: Option<Arc<dyn TokenSink>>,
 }
 
 /// What snapshot/plan state an execution carries.
@@ -93,16 +74,16 @@ impl ExecutionMetadata {
     }
 }
 
-// ─── Lane-aware client resolver ──────────────────────────────────────────────
+// ─── Token sink ─────────────────────────────────────────────────────────────
 
-/// Resolves an upstream HTTP client for a lane by name.
+/// Receives canonical text deltas as a streamed LLM response is folded.
 ///
-/// The data plane implements this extension trait over its lane snapshot map
-/// so a node can obtain the connection pool bound to a specific lane without
-/// the runtime knowing anything about per-lane pools.
-pub trait AsLaneClient: Send + Sync {
-    /// Client for the named lane, if that lane has a pool.
-    fn client_for_lane(&self, lane_id: &str) -> Option<Arc<GatewayHttpClient>>;
+/// The runtime emits deltas; the outer adapter formats them (e.g. as SSE
+/// `token` events) and handles backpressure.
+#[async_trait::async_trait]
+pub trait TokenSink: Send + Sync {
+    /// Emit one text delta.
+    async fn emit_token(&self, delta: &str);
 }
 
 // ─── MCP tool executor trait ────────────────────────────────────────────────
@@ -195,15 +176,15 @@ impl ExecutionContext {
             deadline: None,
             default_timeout: std::time::Duration::from_secs(60),
             lane_registry,
-            upstream_client: None,
+            upstream_transport: None,
             mcp_executor: None,
             skill_loader: None,
-            lane_clients: None,
+            lane_transports: None,
             metadata: ExecutionMetadata::default(),
             snapshot: None,
             reporter: Arc::new(crate::milestone::NoopReporter),
             extension_registry: None,
-            token_sender: None,
+            token_sink: None,
         }
     }
 
@@ -217,15 +198,15 @@ impl ExecutionContext {
             deadline: self.deadline,
             default_timeout: self.default_timeout,
             lane_registry: self.lane_registry.clone(),
-            upstream_client: self.upstream_client.clone(),
+            upstream_transport: self.upstream_transport.clone(),
             mcp_executor: self.mcp_executor.clone(),
             skill_loader: self.skill_loader.clone(),
-            lane_clients: self.lane_clients.clone(),
+            lane_transports: self.lane_transports.clone(),
             metadata: self.metadata.clone(),
             snapshot: self.snapshot.clone(),
             reporter: self.reporter.clone(),
             extension_registry: self.extension_registry.clone(),
-            token_sender: self.token_sender.clone(),
+            token_sink: self.token_sink.clone(),
         }
     }
 }

@@ -1,11 +1,25 @@
-//! Protocol propagation test: LLM node uses the selected protocol, not hardcoded OpenAI.
+//! LLM node ↔ gateway transport adapter tests.
+//!
+//! Exercises the workflow runtime's LLM node through the gateway's real
+//! `HyperTransport` adapter (HTTP client, request building, body handling)
+//! against `mock-upstream`. These live in the gateway crate so
+//! `workflow-runtime` has no HTTP framework dependency.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use relay_gateway::upstream::{HyperTransport, build_http_client};
 use workflow_runtime::context::{ExecutionContext, LaneEntry, LaneRegistry};
 use workflow_runtime::execution::{ExecutionPlan, NodeRuntime};
 use workflow_runtime::nodes::{NodeInput, RuntimeValue};
 use workflow_schema::*;
+
+fn test_transport() -> Arc<dyn workflow_runtime::UpstreamTransport> {
+    Arc::new(HyperTransport::new(Arc::new(build_http_client(
+        Duration::from_secs(90),
+        16,
+    ))))
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -119,11 +133,8 @@ async fn anthropic_protocol_routes_to_messages_endpoint() {
     let plan = ExecutionPlan::compile(&wf).expect("failed to compile plan");
     let rt = NodeRuntime::new(plan);
 
-    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build_http();
-
     let mut ctx = ExecutionContext::new(wf.id.clone(), "test-run".into(), lanes);
-    ctx.upstream_client = Some(Arc::new(client));
+    ctx.upstream_transport = Some(test_transport());
 
     let input = NodeInput::message(RuntimeValue::Json(serde_json::json!({
         "messages": [{"role": "user", "content": "Hello!"}]
@@ -234,11 +245,8 @@ async fn multimodal_content_blocks_are_preserved() {
     let plan = ExecutionPlan::compile(&wf).expect("failed to compile plan");
     let rt = NodeRuntime::new(plan);
 
-    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build_http();
-
     let mut ctx = ExecutionContext::new(wf.id.clone(), "test-run".into(), lanes);
-    ctx.upstream_client = Some(Arc::new(client));
+    ctx.upstream_transport = Some(test_transport());
 
     let input = NodeInput::message(RuntimeValue::Json(serde_json::json!({
         "messages": [{
@@ -296,5 +304,62 @@ async fn multimodal_content_blocks_are_preserved() {
             "expected content to be an array of blocks, got: {}",
             content
         );
+    }
+}
+
+/// Verifies the full Input → LLM → Output path over the gateway's
+/// `HyperTransport` adapter decodes a canonical response from mock JSON.
+#[tokio::test]
+async fn llm_node_with_mock_upstream_over_hyper_transport() {
+    let mock_cfg = mock_upstream::MockConfig {
+        mode: mock_upstream::MockMode::Json,
+        json_body: r#"{"id":"chatcmpl-test","object":"chat.completion","created":1234567890,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"Hello from mock!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#.into(),
+        ..mock_upstream::MockConfig::default()
+    };
+    let mock = mock_upstream::spawn_mock(mock_cfg)
+        .await
+        .expect("failed to spawn mock");
+    let base_url: url::Url = format!("http://{}", mock.addr)
+        .parse()
+        .expect("invalid mock base URL");
+
+    let mut lanes = LaneRegistry::new();
+    lanes.register(LaneEntry {
+        id: "test-lane".into(),
+        base_url,
+        authorization: None,
+    });
+    let lanes = Arc::new(lanes);
+
+    let wf = Workflow {
+        id: "wf6".into(),
+        name: "llm".into(),
+        version: 1,
+        nodes: vec![
+            input_node("in"),
+            llm_node("llm1", "test-lane", "openai_chat"),
+            output_node("out"),
+        ],
+        edges: vec![simple_edge("in", "llm1"), simple_edge("llm1", "out")],
+    };
+    let plan = ExecutionPlan::compile(&wf).expect("compile failed");
+    let rt = NodeRuntime::new(plan);
+
+    let mut ctx = ExecutionContext::new(wf.id.clone(), "test-run".into(), lanes);
+    ctx.upstream_transport = Some(test_transport());
+
+    let input = NodeInput::message(RuntimeValue::Json(serde_json::json!({
+        "messages": [{"role": "user", "content": "Hello!"}]
+    })));
+    let output = rt.execute(&ctx, input).await.expect("execution failed");
+
+    match output.value {
+        RuntimeValue::Json(json) => {
+            assert!(
+                json.get("id").is_some() || json.get("model").is_some(),
+                "Expected canonical response with id/model, got: {json}"
+            );
+        }
+        other => panic!("Expected JSON response, got: {other:?}"),
     }
 }
