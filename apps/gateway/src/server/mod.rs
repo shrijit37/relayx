@@ -5,6 +5,7 @@ use tokio::net::TcpListener;
 
 use crate::application::publication::PublicationState;
 use crate::composition;
+use crate::credentials::SharedCredentialProvider;
 
 /// The gateway server — binds listeners and serves traffic.
 pub struct GatewayServer {
@@ -16,6 +17,9 @@ pub struct GatewayServer {
     /// Shared publication state (publisher + per-lane pools). When present,
     /// the server publishes into it and hot-swaps are visible to its workers.
     publication: Option<Arc<PublicationState>>,
+    /// Gateway-side credential provider for resolving opaque lane references
+    /// in the HTTP transport adapter.
+    credentials: SharedCredentialProvider,
 }
 
 impl GatewayServer {
@@ -42,6 +46,7 @@ impl GatewayServer {
             metrics_handle,
             workflow_snapshot,
             publication: None,
+            credentials: default_credentials(),
         })
     }
 
@@ -65,7 +70,17 @@ impl GatewayServer {
             metrics_handle,
             workflow_snapshot: None,
             publication,
+            credentials: default_credentials(),
         })
+    }
+
+    /// Override the gateway-side credential provider used by outer adapters.
+    ///
+    /// When an external publication state is supplied, its provider takes
+    /// precedence so lane pools and shared transports stay consistent.
+    pub fn with_credential_provider(mut self, credentials: SharedCredentialProvider) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     /// Run the gateway until shutdown signal.
@@ -77,6 +92,7 @@ impl GatewayServer {
             self.metrics_handle,
             self.workflow_snapshot,
             self.publication,
+            self.credentials,
         );
 
         // ── Listeners ──────────────────────────────────────────────────────
@@ -119,6 +135,10 @@ impl GatewayServer {
 
         Ok(())
     }
+}
+
+fn default_credentials() -> SharedCredentialProvider {
+    Arc::new(crate::credentials::EnvCredentialProvider::from_env())
 }
 
 #[cfg(test)]

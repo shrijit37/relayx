@@ -191,7 +191,7 @@ mod tests {
         registry.register(LaneEntry {
             id: "test-lane".into(),
             base_url,
-            authorization: None,
+            credential_ref: None,
         });
         Arc::new(registry)
     }
@@ -368,12 +368,12 @@ mod tests {
         two_lanes.register(LaneEntry {
             id: "a".into(),
             base_url: a,
-            authorization: None,
+            credential_ref: None,
         });
         two_lanes.register(LaneEntry {
             id: "b".into(),
             base_url: b,
-            authorization: None,
+            credential_ref: None,
         });
 
         let wf = Workflow {

@@ -21,6 +21,8 @@ use workflow_runtime::transport::{
     TransportError, UpstreamBody, UpstreamRequest, UpstreamResponse, UpstreamTransport,
 };
 
+use crate::credentials::CredentialProvider;
+
 /// Shared hyper client type used for upstream requests.
 pub type GatewayClient =
     hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
@@ -39,14 +41,23 @@ pub fn build_http_client(idle_timeout: Duration, max_idle_per_host: usize) -> Ga
 }
 
 /// Hyper-backed implementation of the workflow runtime's transport port.
+///
+/// Resolves the request's opaque credential reference through the injected
+/// [`CredentialProvider`] and attaches the resulting `Authorization` header
+/// here, at the HTTP boundary — the runtime never handles resolved secrets.
 pub struct HyperTransport {
     client: Arc<GatewayClient>,
+    credentials: Arc<dyn CredentialProvider>,
 }
 
 impl HyperTransport {
-    /// Wrap an existing client (usually a per-lane pool or the shared client).
-    pub fn new(client: Arc<GatewayClient>) -> Self {
-        Self { client }
+    /// Wrap an existing client (usually a per-lane pool or the shared client)
+    /// and the gateway credential provider that authenticates upstream calls.
+    pub fn new(client: Arc<GatewayClient>, credentials: Arc<dyn CredentialProvider>) -> Self {
+        Self {
+            client,
+            credentials,
+        }
     }
 }
 
@@ -58,6 +69,16 @@ impl UpstreamTransport for HyperTransport {
             .uri(request.url.as_str());
         for (name, value) in &request.headers {
             builder = builder.header(name.as_str(), value.as_str());
+        }
+        let has_explicit_auth = request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        if !has_explicit_auth
+            && let Some(reference) = request.credential_ref.as_deref()
+            && let Some(authorization) = self.credentials.resolve(reference)
+        {
+            builder = builder.header(http::header::AUTHORIZATION, authorization);
         }
         let req = builder
             .body(Body::from(request.body))

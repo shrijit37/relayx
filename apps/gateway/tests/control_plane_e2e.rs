@@ -4,10 +4,11 @@
 //! control plane does it:
 //!
 //! ```text
-//! WireSnapshot (lanes as WireLane, credential resolved)
+//! WireSnapshot (lanes carry only an opaque credential_ref)
 //!    → gateway admin POST /publish (compile + atomic swap)
 //!    → gateway proxy POST /v1/workflow (compiled plan from the bundle)
-//!    → mock upstream (receives the lane's resolved Authorization header)
+//!    → gateway credential provider resolves the reference at the HTTP boundary
+//!    → mock upstream (receives the resolved Authorization header)
 //!    → streamed response back to the client
 //! ```
 //!
@@ -17,7 +18,7 @@
 //! - a failed publish (invalid lane URL) leaves v1 serving requests
 //! - snapshot + lane pools are acquired as one coherent bundle per request
 //! - the lane's resolved credential reaches the upstream as `authorization`,
-//!   never embedded in workflow JSON
+//!   never embedded in workflow JSON, the wire snapshot, or runtime lanes
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use mock_upstream::{MockConfig, MockMode, spawn_mock};
 use relay_gateway::application::publication::{
     PublicationState, WireLane, WireSnapshot, WireWorkflow,
 };
+use relay_gateway::credentials::{CredentialProvider, SharedCredentialProvider};
 use relay_gateway::lanes::HyperPoolBuilder;
 use relay_gateway::server::GatewayServer;
 use test_harness::{free_port, post_hyper};
@@ -38,6 +40,23 @@ use workflow_schema::*;
 // covered in publication_hot_swap.rs; here we prove the full data-plane flow:
 // WireSnapshot → compile+atomic swap → gateway request → provider → stream,
 // including per-lane credential propagation.
+
+/// Test credential provider: resolves the opaque lane reference to a bearer
+/// header only at the gateway transport boundary.
+struct TestCredentialProvider;
+
+impl CredentialProvider for TestCredentialProvider {
+    fn resolve(&self, reference: &str) -> Option<String> {
+        match reference {
+            "env:RELAYX_TEST_KEY" => Some("Bearer sk-test-credential".into()),
+            _ => None,
+        }
+    }
+}
+
+fn test_credentials() -> SharedCredentialProvider {
+    Arc::new(TestCredentialProvider)
+}
 
 fn input_node() -> Node {
     Node {
@@ -164,10 +183,11 @@ workflow_id = "wf6"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        test_credentials(),
     ));
 
-    // The wire snapshot carries the lane as a `WireLane` with a resolved
-    // credential — exactly what the control plane serializes at publish time.
+    // The wire snapshot carries only an opaque credential reference — never
+    // the resolved bearer token.
     let wire = WireSnapshot {
         snapshot_version: 1,
         extensions: vec![],
@@ -179,7 +199,7 @@ workflow_id = "wf6"
                 "lane-a".into(),
                 WireLane {
                     base_url: lane_url.clone(),
-                    authorization: Some("Bearer sk-test-credential".into()),
+                    credential_ref: Some("env:RELAYX_TEST_KEY".into()),
                 },
             )]),
         }],
@@ -262,7 +282,7 @@ workflow_id = "wf6"
         "streamed response carries content"
     );
 
-    // ── The lane's resolved credential reached the upstream ──────────────
+    // ── The provider-resolved credential reached the upstream ────────────
     let headers = mock
         .state
         .last_request_headers
@@ -273,7 +293,7 @@ workflow_id = "wf6"
     assert_eq!(
         headers.get("authorization").map(|v| v.as_str()),
         Some("Bearer sk-test-credential"),
-        "per-lane credential resolved at publish time reaches the provider"
+        "gateway credential provider resolves the opaque reference at the HTTP boundary"
     );
 
     // The secret itself never appears inside the workflow runtime body.
@@ -330,6 +350,7 @@ workflow_id = "wf6"
         Arc::new(InMemoryPublisher::new()),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        test_credentials(),
     ));
 
     // v1: valid lane URL, publishes fine.
@@ -344,7 +365,7 @@ workflow_id = "wf6"
                 "lane-a".into(),
                 WireLane {
                     base_url: format!("http://{}", mock.addr),
-                    authorization: None,
+                    credential_ref: None,
                 },
             )]),
         }],
@@ -367,7 +388,7 @@ workflow_id = "wf6"
                 "bad-lane".into(),
                 WireLane {
                     base_url: "not a url".into(),
-                    authorization: None,
+                    credential_ref: None,
                 },
             )]),
         }],

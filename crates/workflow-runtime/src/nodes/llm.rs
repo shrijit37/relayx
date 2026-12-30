@@ -189,17 +189,15 @@ fn build_upstream_request(
     if target_protocol == Protocol::AnthropicMessages {
         headers.push(("anthropic-version".into(), "2023-06-01".into()));
     }
-    // Attach the lane's resolved authorization header when the lane carries
-    // one (control-plane credential resolution, never in workflow JSON).
-    if let Some(auth) = &lane.authorization {
-        headers.push(("authorization".into(), auth.clone()));
-    }
 
     Ok(UpstreamRequest {
         method: "POST".into(),
         url,
         headers,
         body: wire,
+        // The outer transport adapter resolves the opaque reference and adds
+        // the Authorization header; the runtime never sees the secret.
+        credential_ref: lane.credential_ref.clone(),
     })
 }
 

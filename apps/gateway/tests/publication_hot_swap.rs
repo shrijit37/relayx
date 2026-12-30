@@ -113,6 +113,7 @@ async fn publication_load_returns_consistent_snapshot_and_pools() {
         publisher.clone(),
         Default::default(),
         Box::new(pool_builder),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
     publication.publish(snapshot_v1);
 
@@ -136,7 +137,7 @@ fn lanes_with(url: &str) -> Arc<LaneRegistry> {
             Ok(u) => u,
             Err(e) => panic!("invalid lane url: {e}"),
         },
-        authorization: None,
+        credential_ref: None,
     });
     Arc::new(lanes)
 }
@@ -201,6 +202,7 @@ async fn publication_state_compiles_and_publishes_wire_snapshot() {
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     );
 
     state
@@ -225,6 +227,7 @@ async fn validate_compiles_but_does_not_publish() {
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     // Seed a v1 runtime so there is something to verify "unchanged".
@@ -253,12 +256,13 @@ async fn validate_compiles_but_does_not_publish() {
 }
 
 #[tokio::test]
-async fn published_lanes_carry_resolved_authorization() {
+async fn published_lanes_carry_opaque_credential_reference() {
     let publisher = Arc::new(InMemoryPublisher::new());
     let publication = Arc::new(PublicationState::new(
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     let wire = WireSnapshot {
@@ -272,7 +276,7 @@ async fn published_lanes_carry_resolved_authorization() {
                 "lane-a".into(),
                 relay_gateway::application::publication::WireLane {
                     base_url: "http://127.0.0.1:9001".into(),
-                    authorization: Some("Bearer sk-test-123".into()),
+                    credential_ref: Some("env:LANE_TEST_KEY".into()),
                 },
             )]),
         }],
@@ -281,7 +285,7 @@ async fn published_lanes_carry_resolved_authorization() {
     publication
         .publish_workflows(wire)
         .map_err(|e| panic!("publish failed: {e}"))
-        .expect("publish with credential should succeed");
+        .expect("publish with credential reference should succeed");
 
     let snap = match publication.snapshot() {
         Some(s) => s,
@@ -293,9 +297,13 @@ async fn published_lanes_carry_resolved_authorization() {
         .ok_or("lane-a missing from snapshot")
         .expect("lane registered");
     assert_eq!(
-        lane.authorization.as_deref(),
-        Some("Bearer sk-test-123"),
-        "resolved credential carried on the lane entry"
+        lane.credential_ref.as_deref(),
+        Some("env:LANE_TEST_KEY"),
+        "only the opaque credential reference is carried on the lane entry"
+    );
+    assert!(
+        !format!("{lane:?}").contains("Bearer"),
+        "resolved credentials must never enter the runtime lane model"
     );
 
     // The default (test-only) path must NOT leak a credential by accident.
@@ -310,7 +318,7 @@ async fn published_lanes_carry_resolved_authorization() {
                 "lane-a".into(),
                 relay_gateway::application::publication::WireLane {
                     base_url: "http://127.0.0.1:9001".into(),
-                    authorization: None,
+                    credential_ref: None,
                 },
             )]),
         }],
@@ -326,7 +334,7 @@ async fn published_lanes_carry_resolved_authorization() {
     assert_eq!(
         snap.lanes()
             .get("lane-a")
-            .and_then(|l| l.authorization.clone()),
+            .and_then(|l| l.credential_ref.clone()),
         None,
         "no fallback credential is invented"
     );
@@ -363,6 +371,7 @@ workflow_id = "echo-wf"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     publication.publish(snapshot_at(1));
@@ -451,6 +460,7 @@ workflow_id = "echo-wf"
         Arc::new(InMemoryPublisher::new()),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     // Publish the echo workflow (Input → Output, no provider needed).
@@ -543,6 +553,7 @@ workflow_id = "echo-wf"
         Arc::new(InMemoryPublisher::new()),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
     publication.publish(snapshot_at(3));
 

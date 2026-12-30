@@ -105,6 +105,7 @@ workflow_id = "echo-wf"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     let server = match GatewayServer::with_publication(config, Some(publication.clone())) {
@@ -162,6 +163,7 @@ workflow_id = "echo-wf"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
     let server = match GatewayServer::with_publication(config, Some(publication.clone())) {
         Ok(s) => s,

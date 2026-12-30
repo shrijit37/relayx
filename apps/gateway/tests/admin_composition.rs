@@ -26,6 +26,7 @@ use relay_gateway::application::publication::{
 use relay_gateway::application::run::WorkflowRunner;
 use relay_gateway::composition;
 use relay_gateway::config::GatewayConfig;
+use relay_gateway::credentials::{EnvCredentialProvider, SharedCredentialProvider};
 use relay_gateway::errors::GatewayError;
 use relay_gateway::lanes::HyperPoolBuilder;
 use relay_gateway::observability;
@@ -125,11 +126,21 @@ fn llm_workflow() -> Workflow {
     }
 }
 
-fn publication_with_llm_workflow(base_url: &str, snapshot_version: u64) -> Arc<PublicationState> {
+fn test_credentials(vars: HashMap<String, String>) -> SharedCredentialProvider {
+    Arc::new(EnvCredentialProvider::from_vars(vars))
+}
+
+fn publication_with_llm_workflow(
+    base_url: &str,
+    snapshot_version: u64,
+    credential_ref: Option<&str>,
+    credentials: SharedCredentialProvider,
+) -> Arc<PublicationState> {
     let publication = Arc::new(PublicationState::new(
         Arc::new(InMemoryPublisher::new()),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        credentials,
     ));
     let wire = WireSnapshot {
         snapshot_version,
@@ -142,7 +153,7 @@ fn publication_with_llm_workflow(base_url: &str, snapshot_version: u64) -> Arc<P
                 "mock".into(),
                 WireLane {
                     base_url: base_url.into(),
-                    authorization: None,
+                    credential_ref: credential_ref.map(str::to_owned),
                 },
             )]),
         }],
@@ -227,7 +238,12 @@ async fn runner_executes_prepared_run_on_injected_transport() {
         calls: calls.clone(),
         body: openai_json_body().as_bytes().to_vec(),
     });
-    let publication = publication_with_llm_workflow("http://127.0.0.1:1", 7);
+    let publication = publication_with_llm_workflow(
+        "http://127.0.0.1:1",
+        7,
+        None,
+        test_credentials(HashMap::new()),
+    );
     let runner = WorkflowRunner::new(Some(publication), transport);
 
     let prepared = runner
@@ -285,6 +301,7 @@ async fn runner_prepare_maps_configuration_and_not_found_errors() {
         Arc::new(InMemoryPublisher::new()),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
     let no_snapshot = WorkflowRunner::new(Some(empty), transport.clone());
     match no_snapshot.prepare("llm-wf", &serde_json::json!({})) {
@@ -297,7 +314,12 @@ async fn runner_prepare_maps_configuration_and_not_found_errors() {
         _ => panic!("expected Internal(no published snapshot) before any publish"),
     }
 
-    let publication = publication_with_llm_workflow("http://127.0.0.1:1", 1);
+    let publication = publication_with_llm_workflow(
+        "http://127.0.0.1:1",
+        1,
+        None,
+        test_credentials(HashMap::new()),
+    );
     let runner = WorkflowRunner::new(Some(publication), transport);
     match runner.prepare("missing-wf", &serde_json::json!({})) {
         Err(GatewayError::InvalidRequest { status, message }) => {
@@ -322,7 +344,12 @@ async fn compose_admin_run_uses_shared_upstream_client() {
     .expect("spawn mock upstream");
     let lane_url = format!("http://{}", mock.addr);
 
-    let publication = publication_with_llm_workflow(&lane_url, 11);
+    let credentials = test_credentials(HashMap::from([(
+        "COMPOSED_KEY".into(),
+        "sk-composed-secret".into(),
+    )]));
+    let publication =
+        publication_with_llm_workflow(&lane_url, 11, Some("env:COMPOSED_KEY"), credentials.clone());
     let (raw, compiled) = server_config();
     let metrics_handle = observability::install_metrics().expect("install metrics recorder");
     let wiring = composition::compose(
@@ -331,6 +358,7 @@ async fn compose_admin_run_uses_shared_upstream_client() {
         metrics_handle,
         None,
         Some(publication),
+        credentials,
     );
 
     let response = wiring
@@ -362,13 +390,32 @@ async fn compose_admin_run_uses_shared_upstream_client() {
         mock.state.requests_served.load(Ordering::Relaxed) >= 1,
         "the composed admin run must reach the mock provider through the shared client"
     );
+    let headers = mock
+        .state
+        .last_request_headers
+        .lock()
+        .expect("headers lock")
+        .clone()
+        .expect("mock captured headers");
+    assert_eq!(
+        headers.get("authorization").map(|v| v.as_str()),
+        Some("Bearer sk-composed-secret"),
+        "the composed shared transport resolves the lane's opaque credential reference"
+    );
 }
 
 #[tokio::test]
 async fn compose_without_publication_exposes_no_workflow_routes() {
     let (raw, compiled) = server_config();
     let metrics_handle = observability::install_metrics().expect("install metrics recorder");
-    let wiring = composition::compose(compiled, raw.server(), metrics_handle, None, None);
+    let wiring = composition::compose(
+        compiled,
+        raw.server(),
+        metrics_handle,
+        None,
+        None,
+        test_credentials(HashMap::new()),
+    );
 
     let health = Request::builder()
         .uri("/healthz")

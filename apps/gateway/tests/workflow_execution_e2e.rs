@@ -178,6 +178,7 @@ workflow_id = "{workflow_id}"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     // Publish the workflow + its lanes.
@@ -195,7 +196,7 @@ workflow_id = "{workflow_id}"
                         k.clone(),
                         relay_gateway::application::publication::WireLane {
                             base_url: v.clone(),
-                            authorization: None,
+                            credential_ref: None,
                         },
                     )
                 })
