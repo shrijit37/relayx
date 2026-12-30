@@ -29,6 +29,17 @@ pub enum Protocol {
     OpenAiResponses,
 }
 
+impl Protocol {
+    /// Canonical upstream path for this protocol's primary endpoint.
+    pub fn upstream_path(&self) -> &'static str {
+        match self {
+            Protocol::OpenAiChatCompletions => "/v1/chat/completions",
+            Protocol::AnthropicMessages => "/v1/messages",
+            Protocol::OpenAiResponses => "/v1/responses",
+        }
+    }
+}
+
 impl std::fmt::Display for Protocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

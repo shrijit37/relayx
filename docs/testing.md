@@ -105,12 +105,12 @@ The `crates/test-harness` crate provides in-process spawn helpers:
 
 ## Protocol conformance (Phase 2, COMPLETE)
 
-133 tests in `crates/protocol-core/`:
+144 tests in `crates/protocol-core/`:
 
-- 38 unit tests across SSE parser + 3 adapters
+- 53 unit tests across the translation engine, stream translator/accumulator, SSE parser, and 3 adapters
 - 26 streaming boundary tests (byte-level splitting, format roundtrip, edge cases)
-- 41 translation e2e tests (OpenAI↔Anthropic, Responses, tool calls, streaming, reasoning, capability loss detection)
-- 13 canonical/error tests (serde roundtrips, error variants, capability helpers)
+- 49 translation e2e tests (OpenAI↔Anthropic, Responses, tool calls, streaming, reasoning, capability loss detection)
+- 11 canonical/error tests (serde roundtrips, error variants, capability helpers)
 - 5 property tests (SSE parser fuzzing, canonical/usage serde roundtrip)
 - Benchmark suite in `benches/translation_throughput.rs` (4 groups: request_decode, response_encode, stream_event_encode, cross_adapter)
 

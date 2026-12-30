@@ -929,6 +929,118 @@ pub fn encode_stream_event(
     }
 }
 
+impl ResponsesStreamEvent {
+    /// SSE `event:` field name for this wire event.
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            ResponsesStreamEvent::ResponseCreated { .. } => "response.created",
+            ResponsesStreamEvent::ResponseInProgress { .. } => "response.in_progress",
+            ResponsesStreamEvent::ResponseOutputItemAdded { .. } => "response.output_item.added",
+            ResponsesStreamEvent::ResponseContentPartAdded { .. } => "response.content_part.added",
+            ResponsesStreamEvent::ResponseOutputTextDelta { .. } => "response.output_text.delta",
+            ResponsesStreamEvent::ResponseOutputTextDone { .. } => "response.output_text.done",
+            ResponsesStreamEvent::ResponseFunctionCallArgumentsDelta { .. } => {
+                "response.function_call_arguments.delta"
+            }
+            ResponsesStreamEvent::ResponseFunctionCallArgumentsDone { .. } => {
+                "response.function_call_arguments.done"
+            }
+            ResponsesStreamEvent::ResponseCompleted { .. } => "response.completed",
+            ResponsesStreamEvent::Error { .. } => "error",
+            ResponsesStreamEvent::Other(_) => "response.other",
+        }
+    }
+}
+
+/// Serialize one canonical stream event as an OpenAI Responses SSE frame.
+pub fn encode_stream_sse(
+    event: &CanonicalStreamEvent,
+    response_id: &str,
+    item_id: &str,
+) -> Option<Vec<u8>> {
+    let wire = encode_stream_event(event, response_id, item_id, 0, 0)
+        .ok()
+        .flatten()?;
+    let event_type = wire.event_type();
+    let json = serde_json::to_string(&wire).ok()?;
+    Some(crate::sse::format_sse_event(&json, Some(event_type)))
+}
+
+/// Decode one raw SSE data payload from an OpenAI Responses stream.
+pub fn decode_stream_event(data: &str) -> Vec<CanonicalStreamEvent> {
+    let event: ResponsesStreamEvent = match serde_json::from_str(data) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+    match event {
+        ResponsesStreamEvent::ResponseCreated { response } => {
+            let (id, model) = response
+                .as_ref()
+                .and_then(|r| r.as_object())
+                .map(|r| {
+                    (
+                        r.get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("streaming")
+                            .to_owned(),
+                        r.get("model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+                .unwrap_or_else(|| ("streaming".into(), String::new()));
+            vec![CanonicalStreamEvent::MessageStart {
+                message: StreamMessageInfo {
+                    id,
+                    model,
+                    role: Role::Assistant,
+                },
+            }]
+        }
+        ResponsesStreamEvent::ResponseOutputTextDelta { delta, .. } => delta
+            .filter(|text| !text.is_empty())
+            .map(|text| vec![CanonicalStreamEvent::TextDelta { index: 0, text }])
+            .unwrap_or_default(),
+        ResponsesStreamEvent::ResponseFunctionCallArgumentsDelta { item_id, delta, .. } => delta
+            .map(|delta| {
+                vec![CanonicalStreamEvent::ToolCallDelta {
+                    index: 0,
+                    tool_use_id: item_id,
+                    name: None,
+                    input_json_delta: Some(delta),
+                }]
+            })
+            .unwrap_or_default(),
+        ResponsesStreamEvent::ResponseCompleted {
+            response: Some(resp),
+        } => {
+            let stop_reason = resp.status.as_deref().map(decode_status);
+            let usage = resp.usage.as_ref().map(|u| Usage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                total_tokens: u.total_tokens,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            });
+            vec![CanonicalStreamEvent::MessageDelta { stop_reason, usage }]
+        }
+        ResponsesStreamEvent::Error { error } => {
+            let message = error
+                .as_ref()
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown response stream error")
+                .to_owned();
+            vec![CanonicalStreamEvent::Error {
+                message,
+                code: None,
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
 // ─── Adapter: Response decoding (Responses → canonical) ──────────────────────
 
 /// Decode an OpenAI Responses API response into a canonical response.

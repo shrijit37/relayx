@@ -21,10 +21,12 @@
 
 use std::sync::Arc;
 
-use crate::context::{ExecutionContext, GatewayHttpClient};
+use crate::context::{ExecutionContext, TokenSink};
 use crate::error::NodeError;
 use crate::nodes::{NodeInput, NodeOutput, RuntimeValue};
-use protocol_core::adapters::openai_chat;
+use crate::transport::{
+    TransportError, UpstreamBody, UpstreamRequest, UpstreamResponse, UpstreamTransport,
+};
 use protocol_core::canonical::{CanonicalRequest, Protocol};
 use workflow_schema::LlmConfig;
 
@@ -49,8 +51,8 @@ pub async fn execute(
         .get(&lane_id)
         .ok_or_else(|| NodeError::Internal(format!("lane not found: {lane_id}")))?;
 
-    // Resolve the HTTP client (per-lane pool or shared fallback).
-    let client = resolve_client(ctx, &lane_id)?;
+    // Resolve the transport adapter (per-lane pool or shared fallback).
+    let transport = resolve_transport(ctx, &lane_id)?;
 
     tracing::debug!(
         node_id = %ctx.node_id,
@@ -66,14 +68,14 @@ pub async fn execute(
 
     // Encode to the target protocol wire format using the protocol engine.
     let target_protocol = protocol_target(&protocol);
-    let wire = encode_request(target_protocol, &canonical)?;
+    let wire = protocol_core::engine::encode_request(target_protocol, &canonical)?;
 
-    // Build the HTTP request.
-    let req = build_http_request(wire, lane, target_protocol)?;
+    // Build the transport request.
+    let req = build_upstream_request(wire, lane, target_protocol)?;
 
     // Send the request with timeout and cancellation support.
     let response = send_request_with_timeout(
-        &client,
+        transport.as_ref(),
         req,
         ctx.deadline,
         ctx.default_timeout,
@@ -81,14 +83,14 @@ pub async fn execute(
     )
     .await?;
 
-    if response.status().is_success() {
+    if response.is_success() {
         let canonical_response = decode_response_body(
             response,
             &ctx.cancel_token,
             ctx.deadline,
             target_protocol,
             config.stream,
-            ctx.token_sender.clone(),
+            ctx.token_sink.clone(),
         )
         .await?;
 
@@ -151,76 +153,70 @@ fn resolve_lane_id(config: &LlmConfig, ctx: &ExecutionContext) -> Result<String,
     }
 }
 
-/// Resolve the HTTP client for a given lane.
-fn resolve_client(
+/// Resolve the transport adapter for a given lane.
+fn resolve_transport(
     ctx: &ExecutionContext,
     lane_id: &str,
-) -> Result<Arc<GatewayHttpClient>, NodeError> {
+) -> Result<Arc<dyn UpstreamTransport>, NodeError> {
     // Prefer the lane-bound connection pool (per-lane isolation); fall back to
-    // the shared client (Phase-1 single-pool deployments).
+    // the shared transport (Phase-1 single-pool deployments).
     match ctx
-        .lane_clients
+        .lane_transports
         .as_ref()
-        .and_then(|lc| lc.client_for_lane(lane_id))
+        .and_then(|lt| lt.transport_for_lane(lane_id))
     {
-        Some(c) => Ok(c),
+        Some(t) => Ok(t),
         None => ctx
-            .upstream_client
+            .upstream_transport
             .clone()
-            .ok_or_else(|| NodeError::Internal("no upstream client configured".into())),
+            .ok_or_else(|| NodeError::Internal("no upstream transport configured".into())),
     }
 }
 
-/// Build an HTTP request for the given wire bytes, lane, and protocol.
-fn build_http_request(
+/// Build a transport request for the given wire bytes, lane, and protocol.
+fn build_upstream_request(
     wire: Vec<u8>,
     lane: &crate::context::LaneEntry,
     target_protocol: Protocol,
-) -> Result<hyper::Request<axum::body::Body>, NodeError> {
-    let path = match target_protocol {
-        Protocol::OpenAiChatCompletions => "/v1/chat/completions",
-        Protocol::AnthropicMessages => "/v1/messages",
-        Protocol::OpenAiResponses => "/v1/responses",
-    };
+) -> Result<UpstreamRequest, NodeError> {
     let url = lane
         .base_url
-        .join(path)
+        .join(target_protocol.upstream_path())
         .map_err(|e| NodeError::Internal(format!("invalid lane URL: {e}")))?;
 
-    let mut builder = hyper::Request::builder()
-        .method(hyper::Method::POST)
-        .uri(url.as_str())
-        .header(http::header::CONTENT_TYPE, "application/json");
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     // Anthropic requires an explicit API version header.
     if target_protocol == Protocol::AnthropicMessages {
-        builder = builder.header("anthropic-version", "2023-06-01");
+        headers.push(("anthropic-version".into(), "2023-06-01".into()));
     }
-    // Attach the lane's resolved authorization header when the lane carries
-    // one (control-plane credential resolution, never in workflow JSON).
-    if let Some(auth) = &lane.authorization {
-        builder = builder.header(http::header::AUTHORIZATION, auth);
-    }
-    builder
-        .body(axum::body::Body::from(wire))
-        .map_err(|e| NodeError::Internal(format!("failed to build request: {e}")))
+
+    Ok(UpstreamRequest {
+        method: "POST".into(),
+        url,
+        headers,
+        body: wire,
+        // The outer transport adapter resolves the opaque reference and adds
+        // the Authorization header; the runtime never sees the secret.
+        credential_ref: lane.credential_ref.clone(),
+    })
 }
 
-/// Send an HTTP request with deadline (explicit or default) and cancellation.
+/// Send an upstream request with deadline (explicit or default) and cancellation.
 ///
 /// Uses `tokio::time::timeout` so the request is actually bounded: an
 /// explicit `deadline` wins when present, otherwise `default_timeout`
 /// applies. Cancellation (the browser aborts the run, or a node times out)
 /// preempts both.
 async fn send_request_with_timeout(
-    client: &GatewayHttpClient,
-    req: hyper::Request<axum::body::Body>,
+    transport: &dyn UpstreamTransport,
+    req: UpstreamRequest,
     deadline: Option<tokio::time::Instant>,
     default_timeout: std::time::Duration,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<hyper::Response<hyper::body::Incoming>, NodeError> {
+) -> Result<UpstreamResponse, NodeError> {
     let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + default_timeout);
     tokio::select! {
-        result = tokio::time::timeout_at(deadline, client.request(req)) => {
+        result = tokio::time::timeout_at(deadline, transport.send(req)) => {
             match result {
                 Ok(r) => r.map_err(|e| {
                     NodeError::Provider(protocol_core::error::ProtocolEngineError::ProviderError {
@@ -238,13 +234,23 @@ async fn send_request_with_timeout(
     }
 }
 
+/// Map a transport error from a buffered body read to a node error.
+fn buffered_body_error(err: TransportError, read_context: &str) -> NodeError {
+    match err {
+        TransportError::Read(message) => NodeError::Internal(format!("{read_context}: {message}")),
+        TransportError::Decode(message) | TransportError::Request(message) => {
+            NodeError::Internal(message)
+        }
+    }
+}
+
 /// Buffer the error body of a failed response and surface it as a ProviderError.
-async fn handle_error_response(response: hyper::Response<hyper::body::Incoming>) -> NodeError {
-    let status = response.status();
-    let body = match http_body_util::BodyExt::collect(response.into_body()).await {
-        Ok(b) => b.to_bytes(),
+async fn handle_error_response(mut response: UpstreamResponse) -> NodeError {
+    let status = response.status;
+    let body = match response.body.collect().await {
+        Ok(b) => b,
         Err(e) => {
-            return NodeError::Internal(format!("failed to read error body: {e}"));
+            return buffered_body_error(e, "failed to read error body");
         }
     };
     let body_text = String::from_utf8_lossy(&body).into_owned();
@@ -255,36 +261,33 @@ async fn handle_error_response(response: hyper::Response<hyper::body::Incoming>)
 
 /// Decode a successful response body into a canonical response.
 async fn decode_response_body(
-    response: hyper::Response<hyper::body::Incoming>,
+    mut response: UpstreamResponse,
     cancel: &tokio_util::sync::CancellationToken,
     deadline: Option<tokio::time::Instant>,
     target_protocol: Protocol,
     stream: bool,
-    wire_tx: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
+    token_sink: Option<Arc<dyn TokenSink>>,
 ) -> Result<protocol_core::canonical::CanonicalResponse, NodeError> {
     if stream {
         return decode_streamed_response_incremental(
-            axum::body::Body::new(response.into_body()),
+            response.body,
             cancel,
             deadline,
             target_protocol,
-            wire_tx,
+            token_sink,
         )
         .await;
     }
-    // Non-streaming: buffer the full body, decompress gzip, decode the JSON.
-    let body = http_body_util::BodyExt::collect(response.into_body())
+    // Non-streaming: buffer the full body (transport handles gzip decoding)
+    // and decode the JSON.
+    let raw_bytes = response
+        .body
+        .collect()
         .await
-        .map_err(|e| NodeError::Internal(format!("failed to read response body: {e}")))?
-        .to_bytes();
+        .map_err(|e| buffered_body_error(e, "failed to read response body"))?;
 
     // Fail closed on non-JSON output (mirrors the buffered /run path): a
     // silent null would mask corrupted upstream data.
-    let raw_bytes: Vec<u8> = if body.starts_with(b"\x1f\x8b") {
-        inflate(&body)?
-    } else {
-        body.to_vec()
-    };
     let json: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
         NodeError::Provider(protocol_core::error::ProtocolEngineError::InvalidPayload {
             message: format!("invalid provider JSON response: {e}"),
@@ -312,7 +315,10 @@ async fn decode_response_body(
         _ => {}
     }
 
-    decode_response(target_protocol, json)
+    Ok(protocol_core::engine::decode_response_json(
+        target_protocol,
+        json,
+    )?)
 }
 
 /// Build a canonical request from configuration and input.
@@ -478,49 +484,28 @@ fn parse_content_block(
     }
 }
 
-/// Encode a canonical request to the target protocol.
-fn encode_request(target: Protocol, canonical: &CanonicalRequest) -> Result<Vec<u8>, NodeError> {
-    match target {
-        Protocol::OpenAiChatCompletions => {
-            let req = openai_chat::encode_request(canonical)?;
-            serde_json::to_vec(&req)
-                .map_err(|e| NodeError::Internal(format!("failed to encode request: {e}")))
-        }
-        Protocol::AnthropicMessages => {
-            let req = protocol_core::adapters::anthropic_messages::encode_request(canonical)?;
-            serde_json::to_vec(&req)
-                .map_err(|e| NodeError::Internal(format!("failed to encode request: {e}")))
-        }
-        Protocol::OpenAiResponses => {
-            let req = protocol_core::adapters::openai_responses::encode_request(canonical)?;
-            serde_json::to_vec(&req)
-                .map_err(|e| NodeError::Internal(format!("failed to encode request: {e}")))
-        }
-    }
-}
-
 /// Incrementally decode a streamed (SSE) LLM response body into a canonical
 /// response.
 ///
 /// Reads the body frame-by-frame (bounded memory — never a full-body buffer),
-/// feeding each frame through the SSE parser and folding the deltas into a
-/// single response. Cancellation is checked per frame, and a frame-timeout
-/// guard bounds an endless/keep-alive stream. The target protocol drives how
-/// each SSE event is folded (OpenAI Chat chunks vs Anthropic stream events vs
-/// Responses events).
+/// feeding each frame through the SSE parser and folding canonical stream
+/// events into a single response via protocol-core's `StreamAccumulator`.
+/// Text deltas are forwarded through the optional token channel as they arrive.
+/// Cancellation is checked per frame, and a frame-timeout guard bounds an
+/// endless/keep-alive stream.
 async fn decode_streamed_response_incremental(
-    body: axum::body::Body,
+    mut body: Box<dyn UpstreamBody>,
     cancel: &tokio_util::sync::CancellationToken,
     deadline: Option<tokio::time::Instant>,
     protocol: Protocol,
-    wire_tx: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
+    token_sink: Option<Arc<dyn TokenSink>>,
 ) -> Result<protocol_core::canonical::CanonicalResponse, NodeError> {
     use protocol_core::sse::StreamingSseParser;
+    use protocol_core::streaming::StreamAccumulator;
 
     let mut parser = StreamingSseParser::new();
-    let mut fold = StreamFold::new(protocol, wire_tx);
+    let mut accumulator = StreamAccumulator::new();
 
-    let mut stream = std::pin::pin!(body.into_data_stream());
     loop {
         // Bound each frame wait so a dead-but-open stream can't hang forever.
         // Also enforce the run's ABSOLUTE deadline each frame: an upstream
@@ -533,22 +518,27 @@ async fn decode_streamed_response_incremental(
             }
             frame = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                tokio_stream::StreamExt::next(&mut stream),
+                body.next_chunk(),
             ) => frame,
         };
 
         match frame {
-            Ok(Some(Ok(bytes))) => {
-                for event in parser.feed(&bytes) {
-                    fold.fold(&event).await;
+            Ok(Ok(Some(chunk))) => {
+                for event in parser.feed(&chunk) {
+                    if event.is_done() {
+                        continue;
+                    }
+                    for delta in accumulator.apply_data(protocol, &event.data) {
+                        emit_token(token_sink.as_deref(), &delta).await;
+                    }
                 }
             }
-            Ok(Some(Err(e))) => {
+            Ok(Ok(None)) => break, // stream ended cleanly
+            Ok(Err(e)) => {
                 return Err(NodeError::Internal(format!(
                     "failed to read streamed response: {e}"
                 )));
             }
-            Ok(None) => break, // stream ended cleanly
             Err(_elapsed) => {
                 return Err(NodeError::Internal(
                     "frame timeout while reading streamed response".into(),
@@ -557,10 +547,23 @@ async fn decode_streamed_response_incremental(
         }
     }
     for event in parser.finish() {
-        fold.fold(&event).await;
+        if event.is_done() {
+            continue;
+        }
+        for delta in accumulator.apply_data(protocol, &event.data) {
+            emit_token(token_sink.as_deref(), &delta).await;
+        }
     }
 
-    fold.into_response()
+    Ok(accumulator.into_response())
+}
+
+/// Forward a canonical token delta to the configured sink, blocking on
+/// backpressure instead of silently dropping tokens.
+async fn emit_token(token_sink: Option<&dyn TokenSink>, delta: &str) {
+    if let Some(sink) = token_sink {
+        sink.emit_token(delta).await;
+    }
 }
 
 /// A future that wakes when the run deadline is reached (or never, if none).
@@ -569,314 +572,5 @@ async fn timeout_deadline(deadline: Option<tokio::time::Instant>) {
         tokio::time::sleep_until(d).await;
     } else {
         std::future::pending::<()>().await;
-    }
-}
-
-/// Accumulator for folding SSE events into a canonical response.
-struct StreamFold {
-    protocol: Protocol,
-    response_id: String,
-    model: String,
-    text: String,
-    stop_reason: Option<protocol_core::canonical::FinishReason>,
-    usage: Option<protocol_core::canonical::Usage>,
-    tool_slots: std::collections::HashMap<u32, ToolAccum>,
-    /// Optional channel to forward raw SSE wire bytes for token-level streaming.
-    wire_tx: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
-}
-
-impl StreamFold {
-    fn new(protocol: Protocol, wire_tx: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>) -> Self {
-        Self {
-            protocol,
-            response_id: String::new(),
-            model: String::new(),
-            text: String::new(),
-            stop_reason: None,
-            usage: None,
-            tool_slots: std::collections::HashMap::new(),
-            wire_tx,
-        }
-    }
-
-    /// Emit a token SSE event through the wire channel, blocking on
-    /// backpressure instead of silently dropping tokens.
-    ///
-    /// Inlines the SSE wire format directly: pre-formatting avoids a
-    /// `serde_json::json!` + `to_string()` + `Bytes` allocation per token.
-    async fn emit_token(&self, delta: &str) {
-        if let Some(ref tx) = self.wire_tx {
-            // Worst case: every byte is escaped (\u00XX) → 6 bytes, plus
-            // the fixed SSE framing overhead of ~30 bytes.
-            let mut wire = Vec::with_capacity(delta.len() * 6 + 32);
-            wire.extend_from_slice(b"event: token\ndata: {\"delta\":\"");
-            for byte in delta.bytes() {
-                match byte {
-                    b'"' => wire.extend_from_slice(b"\\\""),
-                    b'\\' => wire.extend_from_slice(b"\\\\"),
-                    b'\n' => wire.extend_from_slice(b"\\n"),
-                    b'\r' => wire.extend_from_slice(b"\\r"),
-                    b'\t' => wire.extend_from_slice(b"\\t"),
-                    b if b < 0x20 => {
-                        // Control characters: \u00XX (4 hex digits, no ambiguity).
-                        wire.extend_from_slice(format!("\\u{:04x}", b).as_bytes());
-                    }
-                    b => wire.push(b),
-                }
-            }
-            wire.extend_from_slice(b"\"}\n\n");
-            let _ = tx.send(bytes::Bytes::from(wire)).await;
-        }
-    }
-
-    /// Fold one parsed SSE event.
-    async fn fold(&mut self, event: &protocol_core::sse::SseEvent) {
-        if event.is_done() {
-            return;
-        }
-        match self.protocol {
-            Protocol::OpenAiResponses => self.fold_responses(event).await,
-            Protocol::AnthropicMessages => self.fold_anthropic(event).await,
-            Protocol::OpenAiChatCompletions => self.fold_chat(event).await,
-        }
-    }
-
-    async fn fold_chat(&mut self, event: &protocol_core::sse::SseEvent) {
-        use protocol_core::adapters::openai_chat::ChatCompletionChunk;
-        let chunk: ChatCompletionChunk = match serde_json::from_str(&event.data) {
-            Ok(c) => c,
-            // Non-ChatCompletions events (keep-alives, other protocols) are
-            // skipped — the response stream they belong to is still valid.
-            Err(_) => return,
-        };
-        if !chunk.id.is_empty() {
-            self.response_id = chunk.id.clone();
-        }
-        if !chunk.model.is_empty() {
-            self.model = chunk.model.clone();
-        }
-        if let Some(chunk_usage) = chunk.usage.as_ref() {
-            self.usage = Some(protocol_core::canonical::Usage {
-                input_tokens: Some(chunk_usage.prompt_tokens),
-                output_tokens: Some(chunk_usage.completion_tokens),
-                total_tokens: Some(chunk_usage.total_tokens),
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: None,
-            });
-        }
-        for choice in &chunk.choices {
-            if let Some(reason) = &choice.finish_reason {
-                self.stop_reason = Some(match reason.as_str() {
-                    "stop" => protocol_core::canonical::FinishReason::Stop,
-                    "length" => protocol_core::canonical::FinishReason::Length,
-                    "tool_calls" => protocol_core::canonical::FinishReason::ToolCalls,
-                    _ => protocol_core::canonical::FinishReason::Other(reason.clone()),
-                });
-            }
-            if let Some(delta) = &choice.delta.content {
-                self.text.push_str(delta);
-                self.emit_token(delta).await;
-            }
-            if let Some(tcs) = &choice.delta.tool_calls {
-                for tc in tcs {
-                    self.tool_slots
-                        .entry(tc.index)
-                        .or_insert_with(|| ToolAccum {
-                            id: tc.id.clone().unwrap_or_else(|| "tool-use".into()),
-                            name: String::new(),
-                            args: String::new(),
-                        });
-                    let slot = match self.tool_slots.get_mut(&tc.index) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    if let Some(name) = tc.function.as_ref().and_then(|f| f.name.clone()) {
-                        slot.name = name;
-                    }
-                    if let Some(args) = tc.function.as_ref().and_then(|f| f.arguments.clone()) {
-                        slot.args.push_str(&args);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Fold an Anthropic stream event. Anthropic SSE events carry a `type`
-    /// discriminator: `message_start`, `content_block_delta`, `message_delta`,
-    /// `message_stop`. Only text deltas / usage / stop are folded here; tool
-    /// delta accumulation is delegated to the canonical fold path.
-    async fn fold_anthropic(&mut self, event: &protocol_core::sse::SseEvent) {
-        use protocol_core::adapters::anthropic_messages::MessagesStreamEvent;
-        let parsed: MessagesStreamEvent = match serde_json::from_str(&event.data) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        match parsed {
-            MessagesStreamEvent::MessageStart { message } => {
-                self.response_id = message.id;
-                self.model = message.model;
-            }
-            MessagesStreamEvent::ContentBlockDelta { delta, .. } => {
-                use protocol_core::adapters::anthropic_messages::MessagesDelta;
-                match delta {
-                    MessagesDelta::TextDelta { text } => {
-                        self.text.push_str(&text);
-                        self.emit_token(&text).await;
-                    }
-                    MessagesDelta::InputJsonDelta { partial_json } => {
-                        // Tool-call JSON accumulation — store for later parsing.
-                        if let Some(last) = self.tool_slots.values_mut().last() {
-                            last.args.push_str(&partial_json);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            MessagesStreamEvent::MessageDelta { delta, usage } => {
-                if let Some(reason) = delta.stop_reason.as_deref() {
-                    self.stop_reason = Some(match reason {
-                        "end_turn" => protocol_core::canonical::FinishReason::Stop,
-                        "max_tokens" => protocol_core::canonical::FinishReason::Length,
-                        "tool_use" => protocol_core::canonical::FinishReason::ToolCalls,
-                        other => protocol_core::canonical::FinishReason::Other(other.to_owned()),
-                    });
-                }
-                self.usage = Some(protocol_core::canonical::Usage {
-                    input_tokens: Some(usage.input_tokens),
-                    output_tokens: Some(usage.output_tokens),
-                    total_tokens: None,
-                    cache_creation_input_tokens: usage.cache_creation_input_tokens,
-                    cache_read_input_tokens: usage.cache_read_input_tokens,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    /// Fold an OpenAI Responses stream event. Responses events use
-    /// `response.output_text.delta` for text deltas and
-    /// `response.completed` for usage / final status.
-    async fn fold_responses(&mut self, event: &protocol_core::sse::SseEvent) {
-        use protocol_core::adapters::openai_responses::ResponsesStreamEvent;
-        let parsed: ResponsesStreamEvent = match serde_json::from_str(&event.data) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        match parsed {
-            ResponsesStreamEvent::ResponseCreated { response } => {
-                if let Some(r) = response.as_ref()
-                    && let Some(id) = r.get("id").and_then(|v| v.as_str())
-                {
-                    self.response_id = id.to_owned();
-                }
-                if let Some(r) = response.as_ref()
-                    && let Some(model) = r.get("model").and_then(|v| v.as_str())
-                {
-                    self.model = model.to_owned();
-                }
-            }
-            ResponsesStreamEvent::ResponseOutputTextDelta { delta, .. } => {
-                if let Some(text) = delta
-                    && !text.is_empty()
-                {
-                    self.text.push_str(&text);
-                    self.emit_token(&text).await;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Build the canonical response from accumulated state.
-    fn into_response(mut self) -> Result<protocol_core::canonical::CanonicalResponse, NodeError> {
-        let mut tool_uses: Vec<protocol_core::canonical::ToolUseBlock> =
-            Vec::with_capacity(self.tool_slots.len());
-        let mut slots: Vec<(u32, ToolAccum)> = self.tool_slots.drain().collect();
-        slots.sort_by_key(|(idx, _)| *idx);
-        for (_, acc) in slots {
-            let input = serde_json::from_str::<serde_json::Value>(&acc.args)
-                .unwrap_or(serde_json::Value::String(acc.args));
-            tool_uses.push(protocol_core::canonical::ToolUseBlock {
-                id: acc.id,
-                name: acc.name,
-                input,
-            });
-        }
-
-        let mut content: Vec<protocol_core::canonical::ContentBlock> = Vec::new();
-        if !self.text.is_empty() {
-            content.push(protocol_core::canonical::ContentBlock::Text(
-                protocol_core::canonical::TextContent { text: self.text },
-            ));
-        }
-        content.extend(
-            tool_uses
-                .into_iter()
-                .map(protocol_core::canonical::ContentBlock::ToolUse),
-        );
-
-        Ok(protocol_core::canonical::CanonicalResponse {
-            id: self.response_id,
-            model: self.model,
-            content,
-            finish_reason: self.stop_reason,
-            usage: self.usage,
-            extensions: protocol_core::canonical::ProviderExtensions::default(),
-        })
-    }
-}
-
-/// Accumulates a single tool-call in a streaming response by delta index.
-struct ToolAccum {
-    id: String,
-    name: String,
-    args: String,
-}
-
-/// Decompress a gzip payload (some providers deliver gzipped response bodies
-/// even without an explicit Content-Encoding, e.g. OpenAI Responses).
-fn inflate(compressed: &[u8]) -> Result<Vec<u8>, NodeError> {
-    let mut decoder = flate2::read::GzDecoder::new(compressed);
-    let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut decoder, &mut out)
-        .map_err(|e| NodeError::Internal(format!("failed to decompress gzip response: {e}")))?;
-    Ok(out)
-}
-
-/// Decode a canonical response from the target protocol response JSON.
-fn decode_response(
-    target: Protocol,
-    payload: serde_json::Value,
-) -> Result<protocol_core::canonical::CanonicalResponse, NodeError> {
-    match target {
-        Protocol::OpenAiChatCompletions => {
-            let resp: openai_chat::ChatCompletionResponse = serde_json::from_value(payload)
-                .map_err(|e| {
-                    NodeError::Provider(protocol_core::error::ProtocolEngineError::InvalidPayload {
-                        message: format!("invalid OpenAI Chat response: {e}"),
-                    })
-                })?;
-            Ok(openai_chat::decode_response(&resp)?)
-        }
-        Protocol::AnthropicMessages => {
-            let resp: protocol_core::adapters::anthropic_messages::MessagesResponse =
-                serde_json::from_value(payload).map_err(|e| {
-                    NodeError::Provider(protocol_core::error::ProtocolEngineError::InvalidPayload {
-                        message: format!("invalid Anthropic Messages response: {e}"),
-                    })
-                })?;
-            Ok(protocol_core::adapters::anthropic_messages::decode_response(resp)?)
-        }
-        Protocol::OpenAiResponses => {
-            let resp: protocol_core::adapters::openai_responses::ResponsesResponse =
-                serde_json::from_value(payload).map_err(|e| {
-                    NodeError::Provider(protocol_core::error::ProtocolEngineError::InvalidPayload {
-                        message: format!("invalid OpenAI Responses response: {e}"),
-                    })
-                })?;
-            Ok(protocol_core::adapters::openai_responses::decode_response(
-                resp,
-            )?)
-        }
     }
 }

@@ -4,7 +4,7 @@
  * ```text
  * load workflow version
  *   → gather ALL active workflows + the one being published
- *   → resolve every referenced lane record (credential_ref → authorization)
+ *   → map every referenced lane record (opaque credential_ref, never secrets)
  *   → build ONE coherent WireSnapshot (global monotonic snapshot_version)
  *   → gateway /validate (compile-only, deterministic plan hash)
  *   → persist COMPILED + plan_hash
@@ -25,9 +25,9 @@
  * this use case never imports `pg`, the environment, or an HTTP client.
  */
 
-import type { CredentialResolver, PublicationStore, PublishGateway, PublishService } from "./ports";
+import type { PublicationStore, PublishGateway, PublishService } from "./ports";
 import type { BundleWorkflow, LaneRecord, PublishResult } from "./types";
-import type { WireSnapshot, WireWorkflow, WireLane } from "./wire";
+import { encodeCredentialRef, type WireSnapshot, type WireWorkflow, type WireLane } from "./wire";
 
 /**
  * Lane ids a workflow references: llm.lane_id, fallback providers, retry
@@ -71,11 +71,12 @@ export function collectCustomExtensionKinds(workflowJson: Record<string, unknown
   return kinds;
 }
 
-/** Resolve a lane row to the wire lane config, credentials out-of-band. */
-function toWireLane(lane: LaneRecord, credentials: CredentialResolver): WireLane {
+/** Map a lane row to the wire lane config. Only the opaque credential
+ * reference travels on the wire; the gateway resolves it at the HTTP edge. */
+function toWireLane(lane: LaneRecord): WireLane {
   return {
     base_url: lane.base_url,
-    authorization: credentials.resolve(lane.credential_ref),
+    credential_ref: encodeCredentialRef(lane.credential_ref),
   };
 }
 
@@ -92,7 +93,6 @@ function toWireLane(lane: LaneRecord, credentials: CredentialResolver): WireLane
 export async function buildCoherentWireNoVersion(
   flows: BundleWorkflow[],
   getLane: (id: string) => Promise<LaneRecord | null>,
-  credentials: CredentialResolver,
   getExtVersions?: (kinds: Set<string>) => Record<string, number>,
 ): Promise<WireSnapshot | { error: string }> {
   const workflows: WireWorkflow[] = [];
@@ -104,7 +104,7 @@ export async function buildCoherentWireNoVersion(
     for (const id of referenced) {
       const lane = await getLane(id);
       if (!lane) return { error: `workflow '${flow.id}' references unknown lane '${id}'` };
-      flowLanes[id] = toWireLane(lane, credentials);
+      flowLanes[id] = toWireLane(lane);
     }
 
     // Collect custom extension kinds from this workflow's Custom nodes.
@@ -148,10 +148,9 @@ export async function allocateSnapshotVersion(
 
 export function createPublishService(deps: {
   store: PublicationStore;
-  credentials: CredentialResolver;
   gateway: PublishGateway;
 }): PublishService {
-  const { store, credentials, gateway } = deps;
+  const { store, gateway } = deps;
 
   /** Build the coherent wire bundle WITHOUT allocating a snapshot version.
    * The version is a placeholder (0) that must be patched via
@@ -176,7 +175,6 @@ export function createPublishService(deps: {
         ...others,
       ],
       (id) => store.getLane(id),
-      credentials,
     );
   }
 
@@ -301,7 +299,6 @@ export function createPublishService(deps: {
       const wire = await buildCoherentWireNoVersion(
         others.map((w) => ({ ...w, revision: "active" as const })),
         (id) => store.getLane(id),
-        credentials,
       );
       if ("error" in wire) {
         return { status: "error", error: wire.error };

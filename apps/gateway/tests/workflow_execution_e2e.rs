@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mock_upstream::{MockConfig, MockMode, spawn_mock};
+use relay_gateway::application::publication::{PublicationState, WireSnapshot, WireWorkflow};
 use relay_gateway::lanes::HyperPoolBuilder;
-use relay_gateway::observability::{PublicationState, WireSnapshot, WireWorkflow};
 use relay_gateway::server::GatewayServer;
 use test_harness::post_hyper;
 use workflow_runtime::InMemoryPublisher;
@@ -178,6 +178,7 @@ workflow_id = "{workflow_id}"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     // Publish the workflow + its lanes.
@@ -193,9 +194,9 @@ workflow_id = "{workflow_id}"
                 .map(|(k, v)| {
                     (
                         k.clone(),
-                        relay_gateway::observability::WireLane {
+                        relay_gateway::application::publication::WireLane {
                             base_url: v.clone(),
-                            authorization: None,
+                            credential_ref: None,
                         },
                     )
                 })

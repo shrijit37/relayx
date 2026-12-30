@@ -1,14 +1,22 @@
 /**
  * Wire types exchanged with the gateway admin API (`/validate`, `/publish`).
  * Mirrors `WireSnapshot`/`WireWorkflow`/`WireLane` in
- * `apps/gateway/src/observability/mod.rs`. The gateway is the only compiler —
- * these are the compile+publish contract.
+ * `apps/gateway/src/application/publication.rs`. The gateway is the only
+ * compiler — these are the compile+publish contract.
  */
+
+/** Encode a credential reference as the opaque `provider:name` form the
+ * gateway's credential provider resolves at the HTTP boundary. */
+export function encodeCredentialRef(
+  ref: { provider: string; ref: string } | null,
+): string | null {
+  return ref ? `${ref.provider}:${ref.ref}` : null;
+}
 
 export type WireLane = {
   base_url: string;
-  /** Resolved Authorization header value; never a credential reference. */
-  authorization?: string | null;
+  /** Opaque credential reference (e.g. `env:OPENAI_API_KEY`), never a secret. */
+  credential_ref?: string | null;
 };
 
 export type WireWorkflow = {

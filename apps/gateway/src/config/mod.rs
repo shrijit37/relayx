@@ -25,14 +25,6 @@ pub fn parse_protocol(name: &str) -> Result<Protocol, ConfigError> {
 }
 
 /// Default path for each protocol on the upstream.
-pub fn protocol_upstream_path(protocol: Protocol) -> &'static str {
-    match protocol {
-        Protocol::OpenAiChatCompletions => "/v1/chat/completions",
-        Protocol::AnthropicMessages => "/v1/messages",
-        Protocol::OpenAiResponses => "/v1/responses",
-    }
-}
-
 // ─── Config errors ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Error)]

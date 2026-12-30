@@ -10,8 +10,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use relay_gateway::application::publication::PublicationState;
 use relay_gateway::lanes::HyperPoolBuilder;
-use relay_gateway::observability::PublicationState;
 use relay_gateway::server::GatewayServer;
 use test_harness::post_hyper;
 use workflow_runtime::InMemoryPublisher;
@@ -63,11 +63,11 @@ fn passthrough_workflow() -> Workflow {
     }
 }
 
-fn wire_snapshot() -> relay_gateway::observability::WireSnapshot {
-    relay_gateway::observability::WireSnapshot {
+fn wire_snapshot() -> relay_gateway::application::publication::WireSnapshot {
+    relay_gateway::application::publication::WireSnapshot {
         snapshot_version: 1,
         extensions: vec![],
-        workflows: vec![relay_gateway::observability::WireWorkflow {
+        workflows: vec![relay_gateway::application::publication::WireWorkflow {
             id: "echo-wf".into(),
             workflow: passthrough_workflow(),
             lanes: std::collections::HashMap::new(),
@@ -105,6 +105,7 @@ workflow_id = "echo-wf"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
 
     let server = match GatewayServer::with_publication(config, Some(publication.clone())) {
@@ -162,6 +163,7 @@ workflow_id = "echo-wf"
         publisher.clone(),
         Default::default(),
         Box::new(HyperPoolBuilder::new(Duration::from_secs(90), 16)),
+        Arc::new(relay_gateway::credentials::EnvCredentialProvider::from_env()),
     ));
     let server = match GatewayServer::with_publication(config, Some(publication.clone())) {
         Ok(s) => s,

@@ -372,6 +372,23 @@ pub fn encode_stream_event(
     }
 }
 
+/// Serialize one canonical stream event as an OpenAI Chat SSE frame.
+pub fn encode_stream_sse(
+    event: &CanonicalStreamEvent,
+    response_id: &str,
+    model: &str,
+    created: u64,
+) -> Option<Vec<u8>> {
+    let chunk = encode_stream_event(event, response_id, model, created)
+        .ok()
+        .flatten()?;
+    let json = serde_json::to_string(&chunk).ok()?;
+    Some(crate::sse::format_sse_event(
+        &json,
+        Some("chat.completion.chunk"),
+    ))
+}
+
 // ─── Internal helpers ────────────────────────────────────────────────────────
 
 /// Encoded chat message fields: (role, content, tool_calls).

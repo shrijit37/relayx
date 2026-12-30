@@ -1,37 +1,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::routing::any;
 use tokio::net::TcpListener;
 
-use crate::config::ConfigSnapshot;
-use crate::lanes::LanePools;
-use crate::observability::PublicationState;
-use crate::proxy::proxy_handler;
-use workflow_runtime::InMemoryPublisher;
-
-/// Shared gateway state, immutable after startup.
-pub struct AppState {
-    pub config: Arc<ConfigSnapshot>,
-    pub client: Arc<
-        hyper_util::client::legacy::Client<
-            hyper_util::client::legacy::connect::HttpConnector,
-            Body,
-        >,
-    >,
-    /// Per-request overall timeout deadline.
-    pub timeout: Duration,
-    /// Runtime publication state: the active compiled snapshot and the
-    /// per-lane connection pools, hot-swappable via `PublicationState`.
-    /// None for pure proxy deployments that don't execute workflows.
-    pub publication: Option<Arc<PublicationState>>,
-}
+use crate::application::publication::PublicationState;
+use crate::composition;
+use crate::credentials::SharedCredentialProvider;
 
 /// The gateway server — binds listeners and serves traffic.
 pub struct GatewayServer {
-    config: Arc<ConfigSnapshot>,
+    config: Arc<crate::config::ConfigSnapshot>,
     server_config: crate::config::ServerConfig,
     metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
     /// Compiled workflow snapshot, when the deployment executes workflows.
@@ -39,6 +17,9 @@ pub struct GatewayServer {
     /// Shared publication state (publisher + per-lane pools). When present,
     /// the server publishes into it and hot-swaps are visible to its workers.
     publication: Option<Arc<PublicationState>>,
+    /// Gateway-side credential provider for resolving opaque lane references
+    /// in the HTTP transport adapter.
+    credentials: SharedCredentialProvider,
 }
 
 impl GatewayServer {
@@ -65,6 +46,7 @@ impl GatewayServer {
             metrics_handle,
             workflow_snapshot,
             publication: None,
+            credentials: default_credentials(),
         })
     }
 
@@ -88,57 +70,34 @@ impl GatewayServer {
             metrics_handle,
             workflow_snapshot: None,
             publication,
+            credentials: default_credentials(),
         })
+    }
+
+    /// Override the gateway-side credential provider used by outer adapters.
+    ///
+    /// When an external publication state is supplied, its provider takes
+    /// precedence so lane pools and shared transports stay consistent.
+    pub fn with_credential_provider(mut self, credentials: SharedCredentialProvider) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     /// Run the gateway until shutdown signal.
     pub async fn run(self) -> anyhow::Result<()> {
-        // ── Proxy client (connection pool) ─────────────────────────────────
-        let client = crate::upstream::build_http_client(Duration::from_secs(90), 64);
+        // Wire shared clients/transports, publication state, and routers.
+        let wiring = composition::compose(
+            self.config,
+            &self.server_config,
+            self.metrics_handle,
+            self.workflow_snapshot,
+            self.publication,
+            self.credentials,
+        );
 
-        // ── Per-lane pools + snapshot publisher ────────────────────────────
-        let pool_builder = crate::lanes::HyperPoolBuilder::new(Duration::from_secs(90), 64);
-        let publication_state = match (self.publication.clone(), self.workflow_snapshot.clone()) {
-            (Some(external), _) => Some(external),
-            (None, Some(snap)) => {
-                let state = Arc::new(PublicationState::new(
-                    Arc::new(InMemoryPublisher::new()),
-                    LanePools::build(&snap, &pool_builder),
-                    Box::new(pool_builder),
-                ));
-                state.publish(snap);
-                Some(state)
-            }
-            (None, None) => None,
-        };
-
-        let state = Arc::new(AppState {
-            config: self.config.clone(),
-            client: Arc::new(client),
-            timeout: Duration::from_millis(self.server_config.total_timeout_ms),
-            publication: publication_state.clone(),
-        });
-
-        // ── Proxy listener ────────────────────────────────────────────────
-        let proxy_router = Router::new()
-            .fallback(any(proxy_handler))
-            .with_state(state.clone());
-
+        // ── Listeners ──────────────────────────────────────────────────────
         let proxy_listener = TcpListener::bind(self.server_config.listen).await?;
         tracing::info!(addr = %self.server_config.listen, "proxy listener started");
-
-        // ── Admin listener ────────────────────────────────────────────────
-        let admin_router = match &publication_state {
-            Some(ps) => crate::observability::admin_router_with_publication(
-                self.metrics_handle.clone(),
-                Some(ps.clone()),
-                self.server_config.admin_api_key.clone(),
-            ),
-            None => crate::observability::admin_router(
-                self.metrics_handle.clone(),
-                self.server_config.admin_api_key.clone(),
-            ),
-        };
 
         let admin_listener = TcpListener::bind(self.server_config.admin_listen).await?;
         tracing::info!(addr = %self.server_config.admin_listen, "admin listener started");
@@ -147,9 +106,9 @@ impl GatewayServer {
         let shutdown_duration = Duration::from_millis(self.server_config.graceful_shutdown_ms);
 
         // Serve proxy until ctrl-c.
-        let proxy_future = axum::serve(proxy_listener, proxy_router.into_make_service());
+        let proxy_future = axum::serve(proxy_listener, wiring.proxy_router.into_make_service());
 
-        let admin_future = axum::serve(admin_listener, admin_router.into_make_service());
+        let admin_future = axum::serve(admin_listener, wiring.admin_router.into_make_service());
 
         // `axum::serve` returns a `Serve` which implements `IntoFuture`,
         // not `Future` directly — wrap it before spawning.
@@ -176,6 +135,10 @@ impl GatewayServer {
 
         Ok(())
     }
+}
+
+fn default_credentials() -> SharedCredentialProvider {
+    Arc::new(crate::credentials::EnvCredentialProvider::from_env())
 }
 
 #[cfg(test)]
@@ -212,7 +175,7 @@ mod tests {
             .get()
             .ok_or_else(|| anyhow::anyhow!("metrics recorder handle unavailable"))?
             .clone();
-        Ok(crate::observability::admin_router(handle, None))
+        Ok(crate::admin::router(handle, None))
     }
 
     #[tokio::test]

@@ -13,19 +13,17 @@ use crate::errors::GatewayError;
 use workflow_runtime::execution::{ExecutionPlan, PlanClassification};
 use workflow_runtime::extension::ExtensionRegistry;
 use workflow_runtime::nodes::{NodeInput, RuntimeValue};
-use workflow_runtime::{ExecutionContext, RuntimeSnapshot};
-
-/// Type alias for the gateway's shared HTTP client.
-pub type GatewayClient =
-    hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
+use workflow_runtime::{
+    AsLaneTransport, ExecutionContext, RuntimeSnapshot, TokenSink, UpstreamTransport,
+};
 
 /// Execute a workflow plan in-process and return the result as an HTTP response.
 ///
 /// The snapshot supplies the lane registry, the pre-compiled plan, and the
 /// execution metadata (snapshot version + plan hash). The request body is
-/// decoded as JSON and wrapped in a `RuntimeValue::Json`. The provided HTTP
-/// client is injected so LLM nodes can reach their upstream providers;
-/// `lane_clients` (when present) resolves a per-lane pool for each lane.
+/// decoded as JSON and wrapped in a `RuntimeValue::Json`. The provided
+/// transport is injected so LLM nodes can reach their upstream providers;
+/// `lane_transports` (when present) resolves a per-lane pool for each lane.
 // ponytail: 9 params is at the ceiling; group into a RequestSpec struct if another is added.
 // NOTE: This function now has 11 params (ceiling was 9). The next parameter
 // addition should introduce a RequestSpec/ExecutionParams struct.
@@ -33,13 +31,13 @@ pub type GatewayClient =
 pub async fn execute_workflow(
     snapshot: &Arc<RuntimeSnapshot>,
     plan: &ExecutionPlan,
-    request_body: Bytes,
+    request_body: bytes::Bytes,
     workflow_id: &str,
     request_id: &str,
-    client: Arc<GatewayClient>,
-    lane_clients: Option<Arc<dyn workflow_runtime::AsLaneClient>>,
+    transport: Arc<dyn UpstreamTransport>,
+    lane_transports: Option<Arc<dyn AsLaneTransport>>,
     deadline: Option<tokio::time::Instant>,
-    token_sender: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
+    token_sink: Option<Arc<dyn TokenSink>>,
     cancel_token: tokio_util::sync::CancellationToken,
     extension_registry: Option<Arc<ExtensionRegistry>>,
 ) -> Result<axum::response::Response<Body>, GatewayError> {
@@ -58,14 +56,14 @@ pub async fn execute_workflow(
         request_id.to_string(),
         snapshot.lanes_arc(),
     );
-    ctx.upstream_client = Some(client);
-    ctx.lane_clients = lane_clients;
+    ctx.upstream_transport = Some(transport);
+    ctx.lane_transports = lane_transports;
     ctx.snapshot = Some(snapshot.clone());
     ctx.deadline = deadline; // NEW: propagate execution deadline
     ctx.metadata = workflow_runtime::ExecutionMetadata::from_snapshot(snapshot, workflow_id);
     ctx.reporter = Arc::new(GatewayMilestones);
     ctx.extension_registry = extension_registry;
-    ctx.token_sender = token_sender;
+    ctx.token_sink = token_sink;
     ctx.cancel_token = cancel_token;
 
     // Dispatch to the appropriate execution path.
@@ -120,5 +118,3 @@ impl workflow_runtime::MilestoneReporter for GatewayMilestones {
         .increment(1);
     }
 }
-
-use bytes::Bytes;

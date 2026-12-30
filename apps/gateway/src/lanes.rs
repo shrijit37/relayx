@@ -13,12 +13,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use workflow_runtime::context::{GatewayHttpClient, LaneEntry};
+use crate::credentials::SharedCredentialProvider;
+use crate::upstream::{GatewayClient, HyperTransport};
+use workflow_runtime::context::LaneEntry;
+use workflow_runtime::transport::UpstreamTransport;
 
 /// Connection-pool factory — the only place Hyper clients are built.
 pub trait PoolBuilder: Send + Sync {
     /// Build the client (pool) for a lane. The pool key is the lane identity.
-    fn build(&self, lane: &LaneEntry) -> Arc<GatewayHttpClient>;
+    fn build(&self, lane: &LaneEntry) -> Arc<GatewayClient>;
 }
 
 /// Standard builder: a Hyper legacy client with keep-alive pooling,
@@ -39,7 +42,7 @@ impl HyperPoolBuilder {
 }
 
 impl PoolBuilder for HyperPoolBuilder {
-    fn build(&self, _lane: &LaneEntry) -> Arc<GatewayHttpClient> {
+    fn build(&self, _lane: &LaneEntry) -> Arc<GatewayClient> {
         // The pool key is the lane identity itself — the builder settings are
         // global; per-lane differentiation lives in `LanePools` keying.
         Arc::new(
@@ -58,7 +61,9 @@ pub struct LaneSnapshot {
     /// Compiled lane entry.
     pub lane: LaneEntry,
     /// The lane's dedicated client.
-    pub client: Arc<GatewayHttpClient>,
+    pub client: Arc<GatewayClient>,
+    /// Transport port bound to this lane's connection pool.
+    pub transport: Arc<dyn UpstreamTransport>,
 }
 
 /// The per-lane pools for one runtime snapshot, keyed by lane id.
@@ -77,15 +82,26 @@ impl Clone for LanePools {
 
 impl LanePools {
     /// Build the per-lane pools from a runtime snapshot's lanes.
-    pub fn build(snapshot: &workflow_runtime::RuntimeSnapshot, builder: &dyn PoolBuilder) -> Self {
+    ///
+    /// Each lane's transport is wrapped with the gateway credential provider,
+    /// which resolves the lane's opaque credential reference at the HTTP
+    /// boundary.
+    pub fn build(
+        snapshot: &workflow_runtime::RuntimeSnapshot,
+        builder: &dyn PoolBuilder,
+        credentials: &SharedCredentialProvider,
+    ) -> Self {
         let mut pools = HashMap::new();
         for (id, lane) in snapshot.lanes().iter() {
             let client = builder.build(lane);
+            let transport: Arc<dyn UpstreamTransport> =
+                Arc::new(HyperTransport::new(client.clone(), credentials.clone()));
             pools.insert(
                 id.clone(),
                 LaneSnapshot {
                     lane: lane.clone(),
                     client,
+                    transport,
                 },
             );
         }
@@ -123,7 +139,7 @@ mod tests {
                 Ok(u) => u,
                 Err(e) => panic!("invalid lane url: {e}"),
             },
-            authorization: None,
+            credential_ref: None,
         });
         registry.register(LaneEntry {
             id: "lane-b".into(),
@@ -131,7 +147,7 @@ mod tests {
                 Ok(u) => u,
                 Err(e) => panic!("invalid lane url: {e}"),
             },
-            authorization: None,
+            credential_ref: None,
         });
         Arc::new(registry)
     }
@@ -140,11 +156,18 @@ mod tests {
         Arc::new(RuntimeSnapshotBuilder::new(1).with_lanes(lanes()).build())
     }
 
+    fn no_credentials() -> SharedCredentialProvider {
+        Arc::new(crate::credentials::EnvCredentialProvider::from_vars(
+            std::collections::HashMap::new(),
+        ))
+    }
+
     #[test]
     fn pools_are_keyed_by_lane_identity() {
         let snap = snapshot();
         let builder = HyperPoolBuilder::new(Duration::from_secs(90), 16);
-        let pools = LanePools::build(&snap, &builder);
+        let credentials = no_credentials();
+        let pools = LanePools::build(&snap, &builder, &credentials);
 
         assert_eq!(pools.len(), 2);
         let a = match pools.get("lane-a") {
@@ -165,7 +188,8 @@ mod tests {
     fn unknown_lane_has_no_pool() {
         let snap = snapshot();
         let builder = HyperPoolBuilder::new(Duration::from_secs(90), 16);
-        let pools = LanePools::build(&snap, &builder);
+        let credentials = no_credentials();
+        let pools = LanePools::build(&snap, &builder, &credentials);
         assert!(pools.get("lane-missing").is_none());
     }
 }

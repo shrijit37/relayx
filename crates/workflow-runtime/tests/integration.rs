@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use workflow_runtime::WorkflowError;
-use workflow_runtime::context::{ExecutionContext, LaneEntry, LaneRegistry};
+use workflow_runtime::context::{ExecutionContext, LaneRegistry};
 use workflow_runtime::execution::{ExecutionPlan, NodeRuntime};
 use workflow_runtime::nodes::{NodeInput, RuntimeValue};
 use workflow_schema::*;
@@ -76,29 +76,6 @@ fn condition_node(id: &str, field: &str, op: ConditionOp, value: serde_json::Val
                 port_type: PortType::Bool,
             },
         ],
-    }
-}
-
-fn llm_node(id: &str, lane_id: &str) -> Node {
-    Node {
-        id: id.into(),
-        kind: NodeKind::Llm,
-        config: NodeConfig::Llm(LlmConfig {
-            protocol: Some("openai_chat".into()),
-            model: Some("gpt-test".into()),
-            temperature: None,
-            max_tokens: None,
-            stream: false,
-            lane_id: Some(lane_id.into()),
-        }),
-        inputs: vec![PortDef {
-            name: "in".into(),
-            port_type: PortType::Message,
-        }],
-        outputs: vec![PortDef {
-            name: "out".into(),
-            port_type: PortType::Message,
-        }],
     }
 }
 
@@ -281,104 +258,13 @@ fn test_router_first_match() {
     assert_eq!(result, RuntimeValue::String("test".into()));
 }
 
-#[test]
-fn test_llm_node_with_mock_upstream() {
-    let result = tokio_test::block_on(async {
-        let mock_cfg = mock_upstream::MockConfig {
-            mode: mock_upstream::MockMode::Json,
-            json_body: r#"{"id":"chatcmpl-test","object":"chat.completion","created":1234567890,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"Hello from mock!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#.into(),
-            ..mock_upstream::MockConfig::default()
-        };
-        let mock = match mock_upstream::spawn_mock(mock_cfg).await {
-            Ok(m) => m,
-            Err(e) => panic!("failed to spawn mock: {e}"),
-        };
-        let base_url: url::Url = match format!("http://{}", mock.addr).parse() {
-            Ok(m) => m,
-            Err(e) => panic!("failed to spawn mock: {e}"),
-        };
-        let mut lanes = LaneRegistry::new();
-        lanes.register(LaneEntry {
-            id: "test-lane".into(),
-            base_url,
-            authorization: None,
-        });
-        let lanes = Arc::new(lanes);
-
-        let wf = Workflow {
-            id: "wf6".into(),
-            name: "llm".into(),
-            version: 1,
-            nodes: vec![
-                input_node("in"),
-                llm_node("llm1", "test-lane"),
-                output_node("out"),
-            ],
-            edges: vec![simple_edge("in", "llm1"), simple_edge("llm1", "out")],
-        };
-        let plan = match ExecutionPlan::compile(&wf) {
-            Ok(p) => p,
-            Err(e) => panic!("compile failed: {e}"),
-        };
-        let rt_runtime = NodeRuntime::new(plan);
-
-        let client =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build_http();
-
-        let mut ctx = ExecutionContext::new(wf.id.clone(), "test-run".into(), lanes);
-        ctx.upstream_client = Some(Arc::new(client));
-
-        let input = NodeInput::message(RuntimeValue::Json(serde_json::json!({
-            "messages": [{"role": "user", "content": "Hello!"}]
-        })));
-
-        let output = rt_runtime.execute(&ctx, input).await;
-        drop(mock);
-        match output {
-            Ok(o) => o.value,
-            Err(e) => panic!("execution failed: {e}"),
-        }
-    });
-
-    // Mock upstream in JSON mode returns {"ok":true,"result":"hello"}
-    // The LLM node decodes it as a canonical response.
-    match &result {
-        RuntimeValue::Json(json) => {
-            assert!(
-                json.get("id").is_some() || json.get("model").is_some(),
-                "Expected canonical response with id/model, got: {json}"
-            );
-        }
-        other => panic!("Expected JSON response, got: {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn test_concurrent_executions() {
-    let mock = match mock_upstream::spawn_mock(mock_upstream::MockConfig::default()).await {
-        Ok(m) => m,
-        Err(e) => panic!("failed to spawn mock: {e}"),
-    };
-    let base_url: url::Url = match format!("http://{}", mock.addr).parse() {
-        Ok(m) => m,
-        Err(e) => panic!("failed to spawn mock: {e}"),
-    };
-    let mut lanes = LaneRegistry::new();
-    lanes.register(LaneEntry {
-        id: "lane1".into(),
-        base_url,
-        authorization: None,
-    });
-    let lanes = Arc::new(lanes);
-
-    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build_http();
+    let lanes = Arc::new(LaneRegistry::new());
 
     let mut handles = vec![];
     for i in 0..5 {
         let lanes = lanes.clone();
-        let client = client.clone();
         let wf = Workflow {
             id: format!("wf-concurrent-{i}"),
             name: format!("concurrent-{i}"),
@@ -392,8 +278,7 @@ async fn test_concurrent_executions() {
                 Err(e) => panic!("compile failed: {e}"),
             };
             let rt = NodeRuntime::new(plan);
-            let mut ctx = ExecutionContext::new(wf.id.clone(), format!("run-{i}"), lanes);
-            ctx.upstream_client = Some(Arc::new(client.clone()));
+            let ctx = ExecutionContext::new(wf.id.clone(), format!("run-{i}"), lanes);
             let input = NodeInput::message(RuntimeValue::String(format!("msg-{i}")));
             match rt.execute(&ctx, input).await {
                 Ok(o) => o.value,

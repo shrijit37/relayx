@@ -8,7 +8,6 @@
 
 import { createPool, dbConfigFromEnv, migrate } from "../src/db/db";
 import { createPostgresPublicationStore } from "../src/db/publication-store";
-import { createEnvCredentialResolver } from "../src/secrets";
 import type { GatewayResult } from "../src/domain/types";
 import Fastify from "fastify";
 
@@ -44,14 +43,13 @@ export async function freshDb(name: string) {
   };
 }
 
-/** Standard publish-service deps wired to the Postgres adapter + env resolver. */
+/** Standard publish-service deps wired to the Postgres adapter. */
 export function publishDeps(
   pool: import("pg").Pool,
   gateway: { validate(p: unknown): Promise<GatewayResult>; publish(p: unknown): Promise<GatewayResult> },
 ) {
   return {
     store: createPostgresPublicationStore(pool),
-    credentials: createEnvCredentialResolver(),
     gateway,
   };
 }

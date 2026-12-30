@@ -46,6 +46,10 @@ Use:
 workflow -> secret reference -> secret manager
 ```
 
+Publication snapshots and runtime lane entries carry only an opaque
+`credential_ref`; the gateway's injected credential provider resolves it to an
+`Authorization` header inside the outer HTTP transport adapter.
+
 Secret values must not appear in:
 
 - logs
@@ -53,6 +57,7 @@ Secret values must not appear in:
 - metrics
 - error messages
 - workflow exports
+- publication wire snapshots or runtime lane metadata
 
 ## Network lanes
 

@@ -8,10 +8,11 @@
 use std::sync::Arc;
 
 use workflow_runtime::RuntimeSnapshotBuilder;
-use workflow_runtime::context::{
-    AsLaneClient, ExecutionContext, GatewayHttpClient, LaneEntry, LaneRegistry,
-};
+use workflow_runtime::context::{ExecutionContext, LaneEntry, LaneRegistry};
 use workflow_runtime::milestone::MilestoneReporter;
+use workflow_runtime::transport::{
+    AsLaneTransport, TransportError, UpstreamRequest, UpstreamResponse, UpstreamTransport,
+};
 use workflow_schema::*;
 
 fn lane(id: &str, url: &str) -> LaneEntry {
@@ -21,7 +22,7 @@ fn lane(id: &str, url: &str) -> LaneEntry {
             Ok(u) => u,
             Err(e) => panic!("invalid lane url: {e}"),
         },
-        authorization: None,
+        credential_ref: None,
     }
 }
 
@@ -80,12 +81,22 @@ fn snapshot_with_lanes() -> Arc<workflow_runtime::RuntimeSnapshot> {
     )
 }
 
-/// A lane-client resolver that hands back a stub client for one lane.
-#[derive(Clone)]
-struct StubLaneClients(Arc<GatewayHttpClient>);
+/// A stub transport implementing the runtime's upstream port.
+struct StubTransport;
 
-impl AsLaneClient for StubLaneClients {
-    fn client_for_lane(&self, lane_id: &str) -> Option<Arc<GatewayHttpClient>> {
+#[async_trait::async_trait]
+impl UpstreamTransport for StubTransport {
+    async fn send(&self, _request: UpstreamRequest) -> Result<UpstreamResponse, TransportError> {
+        Err(TransportError::Request("stub transport".into()))
+    }
+}
+
+/// A lane-transport resolver that hands back a stub transport for one lane.
+#[derive(Clone)]
+struct StubLaneTransports(Arc<dyn UpstreamTransport>);
+
+impl AsLaneTransport for StubLaneTransports {
+    fn transport_for_lane(&self, lane_id: &str) -> Option<Arc<dyn UpstreamTransport>> {
         if lane_id == "lane-a" {
             Some(self.0.clone())
         } else {
@@ -94,11 +105,8 @@ impl AsLaneClient for StubLaneClients {
     }
 }
 
-fn stub_client() -> Arc<GatewayHttpClient> {
-    Arc::new(
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-            .build(hyper_util::client::legacy::connect::HttpConnector::new()),
-    )
+fn stub_transport() -> Arc<dyn UpstreamTransport> {
+    Arc::new(StubTransport)
 }
 
 #[test]
@@ -130,23 +138,23 @@ fn execution_metadata_from_snapshot_missing_plan_produces_empty_hash() {
 }
 
 #[test]
-fn lane_clients_resolve_per_lane() {
+fn lane_transports_resolve_per_lane() {
     let snap = snapshot_with_lanes();
     let lanes = snap.lanes_arc();
     let mut ctx = ExecutionContext::new("wf".into(), "run-2".into(), lanes);
 
-    let client = stub_client();
-    ctx.lane_clients = Some(Arc::new(StubLaneClients(client.clone())));
+    let transport = stub_transport();
+    ctx.lane_transports = Some(Arc::new(StubLaneTransports(transport)));
 
     let resolved = ctx
-        .lane_clients
+        .lane_transports
         .as_ref()
-        .and_then(|lc| lc.client_for_lane("lane-a"));
-    assert!(resolved.is_some(), "lane-a should resolve a client");
+        .and_then(|lt| lt.transport_for_lane("lane-a"));
+    assert!(resolved.is_some(), "lane-a should resolve a transport");
     let missing = ctx
-        .lane_clients
+        .lane_transports
         .as_ref()
-        .and_then(|lc| lc.client_for_lane("no-lane"));
+        .and_then(|lt| lt.transport_for_lane("no-lane"));
     assert!(missing.is_none(), "unknown lane should not resolve");
 }
 

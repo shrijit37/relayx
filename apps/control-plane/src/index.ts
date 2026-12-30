@@ -77,7 +77,6 @@ async function rehydrateGateway(label: string): Promise<{ ok: boolean }> {
     const wire = await buildCoherentWireNoVersion(
       activeFlows,
       (id) => publications.getLane(id),
-      runtime.credentials,
     );
     if ("error" in wire) {
       console.warn(`[${label}] skipped: ${wire.error}`);

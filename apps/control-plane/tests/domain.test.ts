@@ -8,7 +8,6 @@ import { describe, expect, test } from "bun:test";
 import { createPublishService } from "../src/domain/publish";
 import { createWorkflowService } from "../src/domain/workflow-service";
 import type {
-  CredentialResolver,
   PublicationStore,
   PublishGateway,
   PublishService,
@@ -98,10 +97,6 @@ function inMemoryPublicationStore(opts?: {
   };
 }
 
-const credentials: CredentialResolver = {
-  resolve: (ref) => (ref ? `Bearer resolved-${ref.ref}` : null),
-};
-
 function inMemoryGateway(): PublishGateway & {
   validated: unknown[];
   published: unknown[];
@@ -135,7 +130,7 @@ describe("publish use case (in-memory ports)", () => {
   test("validate → compile → publish → commit runs without Postgres or HTTP", async () => {
     const store = inMemoryPublicationStore();
     const gateway = inMemoryGateway();
-    const service = createPublishService({ store, credentials, gateway });
+    const service = createPublishService({ store, gateway });
 
     const result = await service.publish({
       workflowId: "wf-1",
@@ -157,19 +152,19 @@ describe("publish use case (in-memory ports)", () => {
     ]);
     expect(store.failures).toEqual([]);
 
-    // Credential resolution is injected and flows into the wire bundle.
+    // Only the opaque credential reference reaches the wire bundle.
     const wire = gateway.validated[0] as {
-      workflows: Array<{ lanes: Record<string, { authorization: string }> }>;
+      workflows: Array<{ lanes: Record<string, { credential_ref: string }> }>;
     };
-    expect(wire.workflows[0]!.lanes["lane-a"]!.authorization).toBe(
-      "Bearer resolved-TEST_PROVIDER_KEY",
+    expect(wire.workflows[0]!.lanes["lane-a"]!.credential_ref).toBe(
+      "env:TEST_PROVIDER_KEY",
     );
   });
 
   test("unknown lane records a failure and never calls the gateway", async () => {
     const store = inMemoryPublicationStore({ lanes: new Map() });
     const gateway = inMemoryGateway();
-    const service = createPublishService({ store, credentials, gateway });
+    const service = createPublishService({ store, gateway });
 
     const result = await service.publish({
       workflowId: "wf-1",

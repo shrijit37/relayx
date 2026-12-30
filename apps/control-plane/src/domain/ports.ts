@@ -8,7 +8,6 @@
 
 import type {
   BundleWorkflow,
-  CredentialRef,
   GatewayResult,
   LaneRecord,
   LaneRow,
@@ -43,10 +42,6 @@ export interface PublicationStore {
     snapshotVersion?: number;
   }): Promise<void>;
   removeActivePointer(workflowId: string): Promise<void>;
-}
-
-export interface CredentialResolver {
-  resolve(ref: CredentialRef | null): string | null;
 }
 
 export interface PublishGateway {

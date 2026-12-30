@@ -1075,9 +1075,9 @@ fn test_enforce_rejects_drop_policy_loss() {
     let result = anthropic_caps.enforce_translation_losses(&openai_caps);
     assert!(result.is_err());
     let err = result.unwrap_err();
-    let json = err.to_json_body();
-    assert!(json.contains("structured_output"));
-    assert!(json.contains("lossy_translation"));
+    let message = err.to_string();
+    assert!(message.contains("structured_output"));
+    assert!(message.contains("lossy translation"));
 }
 
 #[test]

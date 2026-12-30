@@ -12,34 +12,8 @@ use http_body_util::BodyExt;
 use tokio_stream::Stream;
 
 use crate::errors::GatewayError;
-use crate::server::AppState;
+use crate::state::AppState;
 use crate::transport;
-use workflow_runtime::RuntimeSnapshot;
-
-/// Extension: read the current published runtime snapshot.
-///
-/// `publication` is the active snapshot store; None when the deployment is a
-/// pure proxy (no workflow execution).
-pub trait CurrentSnapshot {
-    fn current_snapshot(&self) -> Option<Arc<RuntimeSnapshot>>;
-}
-
-impl CurrentSnapshot for AppState {
-    fn current_snapshot(&self) -> Option<Arc<RuntimeSnapshot>> {
-        self.publication.as_ref().and_then(|p| p.snapshot())
-    }
-}
-
-/// Extension: per-lane client for a lane name.
-///
-/// The data plane knows which pool belongs to which lane; the runtime calls
-/// this through `ExecutionContext::lane_clients` (via `AsLaneClient`).
-impl workflow_runtime::AsLaneClient for AppState {
-    fn client_for_lane(&self, lane_id: &str) -> Option<Arc<crate::execution::GatewayClient>> {
-        let pools = self.publication.as_ref()?.pools();
-        pools.get(lane_id).map(|snapshot| snapshot.client.clone())
-    }
-}
 
 /// A stream wrapper that enforces a per-frame timeout.
 ///
@@ -276,7 +250,7 @@ async fn translate_proxy_request(
         let mut u = lane_url.clone();
         // Use the target protocol's canonical upstream path, not the
         // client's original path (which is specific to the source protocol).
-        let target_path = crate::config::protocol_upstream_path(engine.target_protocol());
+        let target_path = engine.target_protocol().upstream_path();
         u.set_path(target_path);
         u
     };
@@ -325,8 +299,11 @@ async fn translate_proxy_request(
 
     // ── Translate response ───────────────────────────────────────────────────
     if is_stream {
-        let response_body =
-            engine.stream_response(Body::new(upstream_response.into_body()), lane.frame_timeout)?;
+        let response_body = crate::protocol::stream_response(
+            engine,
+            Body::new(upstream_response.into_body()),
+            lane.frame_timeout,
+        )?;
 
         axum::response::Response::builder()
             .status(status)
@@ -509,7 +486,7 @@ async fn workflow_route_request(
         body_bytes,
         workflow_id,
         request_id,
-        state.client.clone(),
+        state.transport.clone(),
         Some(state.clone()),
         deadline,
         None,
