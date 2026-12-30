@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, test, expect } from "bun:test";
 import Fastify from "fastify";
 import { freshDb } from "./helpers";
+import { createPostgresCatalogStore } from "../src/db/catalog-store";
 
 let db: Awaited<ReturnType<typeof freshDb>> | null = null;
 let app: Awaited<ReturnType<typeof Fastify>> | null = null;
@@ -22,7 +23,7 @@ beforeEach(async () => {
   const { registerCatalogRoutes } = await import(
     "../src/models-dev/routes"
   );
-  registerCatalogRoutes(app, db.pool);
+  registerCatalogRoutes(app, createPostgresCatalogStore(db.pool));
   await app.listen({ port: 0, host: "127.0.0.1" });
 });
 
@@ -280,7 +281,7 @@ test("syncCatalog upserts models from a stubbed fetch", async () => {
   try {
     const { syncCatalog } = await import("../src/models-dev/sync");
     const state = { lastSyncAt: 0, lastSyncOk: false };
-    const meta = await syncCatalog(db!.pool, state);
+    const meta = await syncCatalog(createPostgresCatalogStore(db!.pool), state);
 
     expect(meta).not.toBeNull();
     expect(meta?.model_count).toBe(1);
@@ -322,7 +323,7 @@ test("syncCatalog returns null and leaves DB intact on fetch failure", async () 
     await seedCatalog(db!.pool);
     const { syncCatalog } = await import("../src/models-dev/sync");
     const state = { lastSyncAt: 0, lastSyncOk: false };
-    const meta = await syncCatalog(db!.pool, state);
+    const meta = await syncCatalog(createPostgresCatalogStore(db!.pool), state);
 
     // Fail-open: no meta returned, DB untouched.
     expect(meta).toBeNull();
@@ -350,7 +351,7 @@ test("syncCatalog skips when TTL has not elapsed", async () => {
   try {
     const { syncCatalog } = await import("../src/models-dev/sync");
     const state = { lastSyncAt: Date.now(), lastSyncOk: true };
-    const meta = await syncCatalog(db!.pool, state);
+    const meta = await syncCatalog(createPostgresCatalogStore(db!.pool), state);
     // TTL not elapsed → short-circuits, no network, null returned.
     expect(meta).toBeNull();
     expect(fetchCalls).toBe(0);

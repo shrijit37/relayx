@@ -20,18 +20,14 @@
  * Any failure leaves the previously active runtime untouched — the gateway
  * swaps snapshot + lane pools only on a successful compile of the whole
  * bundle.
+ *
+ * Persistence, credential resolution, and gateway transport are ports:
+ * this use case never imports `pg`, the environment, or an HTTP client.
  */
 
-import type { Pool } from "pg";
-import type { GatewayResult } from "../gateway/client";
+import type { PublicationStore, PublishGateway, PublishService } from "./ports";
+import type { BundleWorkflow, LaneRecord, PublishResult } from "./types";
 import { encodeCredentialRef, type WireSnapshot, type WireWorkflow, type WireLane } from "./wire";
-import type { CredentialRef } from "../secrets";
-import * as repo from "../db/repositories";
-
-type LaneRow = repo.LaneRow & { credential_ref: CredentialRef | null };
-
-/** Lane (and credential) row type used by the publish service. */
-export type LaneRowWithCred = LaneRow;
 
 /**
  * Lane ids a workflow references: llm.lane_id, fallback providers, retry
@@ -77,22 +73,13 @@ export function collectCustomExtensionKinds(workflowJson: Record<string, unknown
 
 /** Map a lane row to the wire lane config. Only the opaque credential
  * reference travels on the wire; the gateway resolves it at the HTTP edge. */
-function toWireLane(lane: LaneRowWithCred): WireLane {
+function toWireLane(lane: LaneRecord): WireLane {
   return {
     base_url: lane.base_url,
     credential_ref: encodeCredentialRef(lane.credential_ref),
   };
 }
 
-/**
- * The SINGLE coherent-bundle builder. Given an explicit set of workflows +
- * a lane resolver + a global snapshot-version allocator, builds ONE
- * `WireSnapshot` where every referenced lane carries only its opaque
- * credential reference and the snapshot version is global (monotonic across
- * restarts and workflows). Used by `createPublishService` and by the
- * rehydrate boot path (review #1, #2, #9, #10) — no caller re-implements
- * lane/bundle resolution.
- */
 /**
  * Build the wire bundle WITHOUT allocating a snapshot version.
  * The snapshot version is a placeholder (0) that must be patched via
@@ -105,7 +92,7 @@ function toWireLane(lane: LaneRowWithCred): WireLane {
  */
 export async function buildCoherentWireNoVersion(
   flows: BundleWorkflow[],
-  getLane: (id: string) => Promise<LaneRowWithCred | null>,
+  getLane: (id: string) => Promise<LaneRecord | null>,
   getExtVersions?: (kinds: Set<string>) => Record<string, number>,
 ): Promise<WireSnapshot | { error: string }> {
   const workflows: WireWorkflow[] = [];
@@ -125,7 +112,12 @@ export async function buildCoherentWireNoVersion(
       allKinds.add(kind);
     }
 
-    workflows.push({ id: flow.id, workflow: flow.workflowJson, lanes: flowLanes, version: flow.version });
+    workflows.push({
+      id: flow.id,
+      workflow: flow.workflowJson,
+      lanes: flowLanes,
+      version: flow.version,
+    });
   }
 
   // Build extension metadata: kind + version for each distinct extension
@@ -144,7 +136,7 @@ export async function buildCoherentWireNoVersion(
 /**
  * Allocate a real snapshot version and patch it into a wire bundle.
  * Call this ONLY when the wire has been validated and is about to be
- * published — this is the only point where a Postgres row is burned.
+ * published — this is the only point where a snapshot version is allocated.
  */
 export async function allocateSnapshotVersion(
   wire: WireSnapshot,
@@ -154,32 +146,12 @@ export async function allocateSnapshotVersion(
   return { ...wire, snapshot_version };
 }
 
-export type PublishResult = {
-  status: "published" | "error";
-  snapshot_version?: number;
-  plan_hash?: string;
-  published_at?: string;
-  error?: string;
-};
-
-/** A workflow that will be part of the coherent bundle. */
-export type BundleWorkflow = {
-  id: string;
-  version: number;
-  workflowJson: Record<string, unknown>;
-  revision: "active" | "target";
-};
-
 export function createPublishService(deps: {
-  pool: Pool;
-  getLane: (id: string) => Promise<LaneRowWithCred | null>;
-  /** Load every ACTIVE workflow (id + latest version) so a publish preserves
-   *  the rest of the runtime. Repository seam. */
-  listActiveWorkflows: (exceptWorkflowIds?: string[]) => Promise<BundleWorkflow[]>;
-  /** Allocate the next global snapshot version (monotonic across restarts). */
-  nextSnapshotVersion: () => Promise<number>;
-  gateway: { validate(p: unknown): Promise<GatewayResult>; publish(p: unknown): Promise<GatewayResult> };
-}) {
+  store: PublicationStore;
+  gateway: PublishGateway;
+}): PublishService {
+  const { store, gateway } = deps;
+
   /** Build the coherent wire bundle WITHOUT allocating a snapshot version.
    * The version is a placeholder (0) that must be patched via
    * `allocateSnapshotVersion` before sending to the gateway for publish.
@@ -191,19 +163,44 @@ export function createPublishService(deps: {
     workflowJson: Record<string, unknown>;
     version: number;
   }): Promise<WireSnapshot | { error: string }> {
-    const others = await deps.listActiveWorkflows([opts.workflowId]);
+    const others = await store.listActiveWorkflows([opts.workflowId]);
     return buildCoherentWireNoVersion(
       [
-        { id: opts.workflowId, version: opts.version, workflowJson: opts.workflowJson, revision: "target" as const },
+        {
+          id: opts.workflowId,
+          version: opts.version,
+          workflowJson: opts.workflowJson,
+          revision: "target" as const,
+        },
         ...others,
       ],
-      async (id) => deps.getLane(id),
+      (id) => store.getLane(id),
     );
   }
 
   return {
     /** Build the coherent wire bundle (validate/compile proxy uses this). */
     buildWire,
+
+    /**
+     * Compile-only dry-run: build the coherent wire bundle and send it to the
+     * gateway's `/validate` endpoint without mutating the active runtime.
+     */
+    async validate(opts: {
+      workflowId: string;
+      workflowJson: Record<string, unknown>;
+      version: number;
+    }) {
+      const wire = await buildWire(opts);
+      if ("error" in wire) return { ok: false as const, error: wire.error };
+      const result = await gateway.validate(wire);
+      if (!result.ok) return { ok: false as const, error: result.error };
+      return {
+        ok: true as const,
+        snapshot_version: result.snapshot_version,
+        workflows: result.workflows,
+      };
+    },
 
     /**
      * Full publish pipeline for one workflow version.
@@ -217,37 +214,55 @@ export function createPublishService(deps: {
 
       const wire = await buildWire({ workflowId, workflowJson, version });
       if ("error" in wire) {
-        await recordFailure(deps.pool, workflowId, version, wire.error, "draft");
+        await store.recordFailure({
+          workflowId,
+          version,
+          error: wire.error,
+          revertTo: "draft",
+        });
         return { status: "error", error: wire.error };
       }
 
       // Compile-only dry-run on the gateway: deterministic plan hash + validation.
       // Version is still a placeholder (0) here — allocated only after validation
       // succeeds so failed validates don't burn snapshot version numbers.
-      const validated = await deps.gateway.validate(wire);
+      const validated = await gateway.validate(wire);
       if (!validated.ok) {
-        await recordFailure(deps.pool, workflowId, version, validated.error, "draft", "", wire.snapshot_version);
+        await store.recordFailure({
+          workflowId,
+          version,
+          error: validated.error,
+          revertTo: "draft",
+          planHash: "",
+          snapshotVersion: wire.snapshot_version,
+        });
         return { status: "error", error: validated.error };
       }
       const planHash =
         validated.workflows.find((w) => w.workflow_id === workflowId)?.plan_hash ?? "";
-      await recordCompiled(deps.pool, workflowId, version, planHash);
+      await store.recordCompiled(workflowId, version, planHash);
 
       // Allocate a real snapshot version NOW — only after validation passed.
-      const publishedWire = await allocateSnapshotVersion(wire, async () => deps.nextSnapshotVersion());
+      const publishedWire = await allocateSnapshotVersion(wire, () => store.nextSnapshotVersion());
 
       // Atomic publish — the gateway swaps snapshot + lane pools in one store.
-      const published = await deps.gateway.publish(publishedWire);
+      const published = await gateway.publish(publishedWire);
       if (!published.ok) {
-        await recordFailure(deps.pool, workflowId, version, published.error, "compiled", planHash, publishedWire.snapshot_version);
+        await store.recordFailure({
+          workflowId,
+          version,
+          error: published.error,
+          revertTo: "compiled",
+          planHash,
+          snapshotVersion: publishedWire.snapshot_version,
+        });
         return { status: "error", error: published.error };
       }
 
       // Post-publish metadata as ONE transaction: if control-plane state and
       // the gateway swap ever disagree, a crash here leaves ACTIVE pointer
       // consistent with the gateway (no silent rollback on next reboot).
-      const publishedAt = await recordPublished(
-        deps.pool,
+      const publishedAt = await store.recordPublished(
         workflowId,
         version,
         planHash,
@@ -264,7 +279,7 @@ export function createPublishService(deps: {
     /**
      * Deactivate a workflow: republish the coherent bundle WITHOUT this
      * workflow, then remove the `workflow_active` pointer. The gateway
-     // stops serving this workflow; the control-plane status reverts to
+     * stops serving this workflow; the control-plane status reverts to
      * `draft`; the DELETE guard no longer blocks deletion.
      */
     async deactivate(opts: {
@@ -273,189 +288,31 @@ export function createPublishService(deps: {
       const { workflowId } = opts;
 
       // Build the coherent wire bundle EXCLUDING the target workflow.
-      const others = await deps.listActiveWorkflows([workflowId]);
+      const others = await store.listActiveWorkflows([workflowId]);
       if (others.length === 0) {
         // No other active workflows — just remove the pointer and skip
         // a gateway publish (nothing left to serve).
-        await removeActivePointer(deps.pool, workflowId);
+        await store.removeActivePointer(workflowId);
         return { status: "deactivated" };
       }
 
       const wire = await buildCoherentWireNoVersion(
         others.map((w) => ({ ...w, revision: "active" as const })),
-        async (id) => deps.getLane(id),
+        (id) => store.getLane(id),
       );
       if ("error" in wire) {
         return { status: "error", error: wire.error };
       }
 
-      const publishedWire = await allocateSnapshotVersion(wire, async () => deps.nextSnapshotVersion());
-      const published = await deps.gateway.publish(publishedWire);
+      const publishedWire = await allocateSnapshotVersion(wire, () => store.nextSnapshotVersion());
+      const published = await gateway.publish(publishedWire);
       if (!published.ok) {
         return { status: "error", error: published.error };
       }
 
       // Remove the active pointer and revert status to draft.
-      await removeActivePointer(deps.pool, workflowId);
+      await store.removeActivePointer(workflowId);
       return { status: "deactivated" };
     },
   };
-}
-
-// ── Persistence helpers (raw SQL through the pool; repositories stay CRUD-only) ──
-// NOTE: the ACTIVE-pointer write here is the ONLY copy — `workflows.upsertActive`
-// in repositories.ts is dead and was removed to avoid a divergent duplicate.
-
-export async function recordCompiled(
-  pool: Pool,
-  workflowId: string,
-  version: number,
-  planHash: string,
-): Promise<void> {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query(
-      "UPDATE workflow_versions SET status = 'compiled', plan_hash = $3 WHERE workflow_id = $1 AND version = $2",
-      [workflowId, version, planHash],
-    );
-    await client.query(
-      "UPDATE workflows SET status = 'compiled', updated_at = now() WHERE id = $1",
-      [workflowId],
-    );
-    await client.query("COMMIT");
-  } catch (e) {
-    await client.query("ROLLBACK");
-    throw e;
-  } finally {
-    client.release();
-  }
-}
-
-export async function recordPublished(
-  pool: Pool,
-  workflowId: string,
-  version: number,
-  planHash: string,
-  snapshotVersion: number,
-): Promise<string> {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query(
-      "UPDATE workflow_versions SET status = 'active' WHERE workflow_id = $1 AND version = $2",
-      [workflowId, version],
-    );
-    await client.query(
-      "UPDATE workflows SET status = 'active', updated_at = now() WHERE id = $1",
-      [workflowId],
-    );
-    const pub = await client.query<{ published_at: string }>(
-      "INSERT INTO publications (id, workflow_id, workflow_version, plan_hash, snapshot_version, status) VALUES ($1,$2,$3,$4,$5,'succeeded') RETURNING published_at",
-      [crypto.randomUUID(), workflowId, version, planHash, snapshotVersion],
-    );
-    await client.query(
-      `INSERT INTO workflow_active (workflow_id, workflow_version, plan_hash, snapshot_version, updated_at)
-       VALUES ($1,$2,$3,$4,now())
-       ON CONFLICT (workflow_id) DO UPDATE
-       SET workflow_version = $2, plan_hash = $3, snapshot_version = $4, updated_at = now()`,
-      [workflowId, version, planHash, snapshotVersion],
-    );
-    await client.query("UPDATE runtime_meta SET snapshot_version = $1, updated_at = now() WHERE id = 'global'", [
-      snapshotVersion,
-    ]);
-    await client.query("COMMIT");
-    return pub.rows[0]?.published_at ?? new Date().toISOString();
-  } catch (e) {
-    await client.query("ROLLBACK");
-    throw e;
-  } finally {
-    client.release();
-  }
-}
-
-async function recordFailure(
-  pool: Pool,
-  workflowId: string,
-  version: number,
-  error: string,
-  revertTo: "draft" | "compiled" = "draft",
-  planHash: string = "",
-  snapshotVersion: number = 0,
-): Promise<void> {
-  // Never fabricate 0/empty for a failure that DID reach a valid plan:
-  // callers pass the real plan_hash + snapshot_version when known so a
-  // downstream monotonicity consumer sees the actual counter, not a
-  // regression to 0 (review).
-  await pool.query(
-    "INSERT INTO publications (id, workflow_id, workflow_version, plan_hash, snapshot_version, status, error) VALUES ($1,$2,$3,$4,$5,'failed',$6)",
-    [crypto.randomUUID(), workflowId, version, planHash, snapshotVersion, error],
-  );
-  await pool.query("UPDATE workflow_versions SET status = $3 WHERE workflow_id = $1 AND version = $2", [workflowId, version, revertTo]);
-}
-
-/** Remove the active pointer and revert workflow status to draft. */
-async function removeActivePointer(pool: Pool, workflowId: string): Promise<void> {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query("DELETE FROM workflow_active WHERE workflow_id = $1", [workflowId]);
-    await client.query(
-      "UPDATE workflows SET status = 'draft', updated_at = now() WHERE id = $1",
-      [workflowId],
-    );
-    await client.query("COMMIT");
-  } catch (e) {
-    await client.query("ROLLBACK");
-    throw e;
-  } finally {
-    client.release();
-  }
-}
-
-/** Allocate the next global snapshot version (monotonic across restarts).
- *  Postgres BIGINT arrives as a string via node-pg. The value is safe as a
- *  JS Number as long as it stays below 2^53 — at that point the deploy is
- *  already long-lived enough to warrant a BigInt migration; here we fail
- *  loudly instead of silently wrapping (review D3). */
-export async function nextSnapshotVersion(pool: Pool): Promise<number> {
-  const { rows } = await pool.query<{ snapshot_version: string }>(
-    "UPDATE runtime_meta SET snapshot_version = snapshot_version + 1, updated_at = now() WHERE id = 'global' RETURNING snapshot_version",
-  );
-  const raw = rows[0]?.snapshot_version;
-  if (!raw) return 1;
-  const v = Number(raw);
-  if (!Number.isSafeInteger(v)) {
-    throw new Error(
-      `runtime_meta snapshot_version ${raw} exceeds Number.MAX_SAFE_INTEGER — time for BigInt migration`,
-    );
-  }
-  return v;
-}
-
-/** All ACTIVE workflows (id + version + JSON), optionally excluding some. */
-export async function listActiveWorkflows(
-  pool: Pool,
-  exceptWorkflowIds: string[] = [],
-): Promise<BundleWorkflow[]> {
-  const exclusions = exceptWorkflowIds.length > 0 ? "WHERE wa.workflow_id != ANY($1)" : "";
-  const params: unknown[] = exceptWorkflowIds.length > 0 ? [exceptWorkflowIds] : [];
-  const { rows } = await pool.query<{
-    workflow_id: string;
-    workflow_version: number;
-    workflow_json: Record<string, unknown>;
-  }>(
-    `SELECT wa.workflow_id, wa.workflow_version, wv.workflow_json
-     FROM workflow_active wa
-     JOIN workflow_versions wv
-       ON wv.workflow_id = wa.workflow_id AND wv.version = wa.workflow_version
-     ${exclusions}`,
-    params,
-  );
-  return rows.map((r) => ({
-    id: r.workflow_id,
-    version: r.workflow_version,
-    workflowJson: r.workflow_json,
-    revision: "active" as const,
-  }));
 }

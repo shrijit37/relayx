@@ -3,18 +3,17 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import type { Pool } from "pg";
-import * as repo from "../../db/repositories";
+import type { LaneStore } from "../../domain/ports";
+import type { CredentialRef } from "../../domain/types";
 import { laneDtoSchema } from "../schemas";
 import { projectIdOf } from "../utils/json-helpers";
-import type { CredentialRef } from "../../secrets";
 
 export function registerLaneRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  lanes: LaneStore,
   defaultProjectId: string,
 ): void {
-  app.get("/lanes", async (req) => repo.lanes.list(pool, projectIdOf(req, defaultProjectId)));
+  app.get("/lanes", async (req) => lanes.list(projectIdOf(req, defaultProjectId)));
 
   app.post("/lanes", async (req, reply) => {
     const parsed = laneDtoSchema.safeParse(req.body);
@@ -38,7 +37,7 @@ export function registerLaneRoutes(
       credential_ref: parsed.data.credential_ref ?? null,
     };
     if (parsed.data.id) laneData.id = parsed.data.id;
-    const created = await repo.lanes.create(pool, laneData);
+    const created = await lanes.create(laneData);
     return reply.code(201).send(created);
   });
 
@@ -60,13 +59,13 @@ export function registerLaneRoutes(
     if (data.egress !== undefined) patch.egress = data.egress;
     if (data.policies !== undefined) patch.policies = data.policies;
     if (data.credential_ref !== undefined) patch.credential_ref = data.credential_ref;
-    const updated = await repo.lanes.update(pool, (req.params as { id: string }).id, patch);
+    const updated = await lanes.update((req.params as { id: string }).id, patch);
     if (!updated) return reply.code(404).send({ error: "lane not found" });
     return updated;
   });
 
   app.delete("/lanes/:id", async (req, reply) => {
-    await repo.lanes.remove(pool, (req.params as { id: string }).id);
+    await lanes.remove((req.params as { id: string }).id);
     return reply.code(204).send();
   });
 }

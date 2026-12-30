@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import Fastify from "fastify";
 import { freshDb, mockGateway } from "./helpers";
-import { buildApp } from "../src/api/routes";
+import { createApp } from "../src/composition";
 import { GatewayClient } from "../src/gateway/client";
 
 let db: Awaited<ReturnType<typeof freshDb>> | null = null;
@@ -20,7 +20,7 @@ beforeEach(async () => {
   await gatewayApp.listen({ port: 0, host: "127.0.0.1" });
   const gw = gatewayApp!;
   const gwBase = `http://127.0.0.1:${(gw.server.address() as { port: number }).port}`;
-  app = await buildApp({
+  app = await createApp({
     pool: db.pool,
     gateway: new GatewayClient(gwBase),
   });
@@ -96,7 +96,7 @@ async function rebuildWithGateway(opts: Parameters<typeof mockGateway>[0]) {
   const gw2 = await mockGateway(opts);
   await gw2.listen({ port: 0, host: "127.0.0.1" });
   const gw2Base = `http://127.0.0.1:${(gw2.server.address() as { port: number }).port}`;
-  app = await buildApp({ pool: db2.pool, gateway: new GatewayClient(gw2Base) });
+  app = await createApp({ pool: db2.pool, gateway: new GatewayClient(gw2Base) });
   await app.listen({ port: 0, host: "127.0.0.1" });
   db = db2;
   gatewayApp = gw2;
@@ -515,7 +515,7 @@ describe("REST API", () => {
     const gw2 = await mockGateway({ mustValidate: true, failRunWith: "provider 500" });
     await gw2.listen({ port: 0, host: "127.0.0.1" });
     const gw2Base = `http://127.0.0.1:${(gw2.server.address() as { port: number }).port}`;
-    app = await buildApp({ pool: db2.pool, gateway: new GatewayClient(gw2Base) });
+    app = await createApp({ pool: db2.pool, gateway: new GatewayClient(gw2Base) });
     await app.listen({ port: 0, host: "127.0.0.1" });
     db = db2;
     gatewayApp = gw2;

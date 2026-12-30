@@ -15,7 +15,7 @@ Machine-checked counts — the single source of truth for numbers quoted anywher
 | rust_tests_workflow_runtime | 82 |
 | rust_tests_mock_upstream | 4 |
 | web_tests | 38 |
-| control_plane_tests | 52 |
+| control_plane_tests | 56 |
 | page_routes | 15 |
 <!-- END CANONICAL FACTS -->
 ## Status
@@ -32,12 +32,13 @@ Read-only model intelligence from [models.dev](https://models.dev), owned by the
 - **Catalog API** — `GET /catalog/status`, `GET /catalog/models?provider=&capability=&search=`, `GET /catalog/providers`, `GET /catalog/logos/:id.svg` (in-memory cached SVG proxy). Wired into the Fastify app via `registerCatalogRoutes`.
 - **Web model picker** — `useCatalogModels` React Query hook fetches from `/catalog/models`. The Inspector's model field shows live catalog models (name, provider, context window) and stores the bare provider-native model id (the `provider/` prefix is stripped) so the wire request is valid.
 - **Run-history reaper** — `apps/control-plane/src/domain/reaper.ts` marks crash-stuck `running` rows older than 5 minutes as `failed`, so the frontend never polls a zombie row forever.
+- **Dependency boundaries** — control-plane use cases (`domain/publish.ts`, `domain/workflow-service.ts`, `domain/reaper.ts`) depend only on ports (`domain/ports.ts`). All SQL lives in `db/` adapters (`publication-store.ts`, `catalog-store.ts`, `run-reaper.ts`, `repositories.ts`), lanes carry only opaque credential references in `secrets.ts`, and Fastify route modules in `api/routes/` only validate input and map use-case results to HTTP. Composition happens in `composition.ts`; in-memory domain tests run without Postgres.
 - **Protocol boundary** — request/response translation and streaming live in `crates/protocol-core/` (`engine::ProtocolEngine`, `streaming::StreamTranslator`, `streaming::StreamAccumulator`) and use the adapters directly. `apps/gateway/src/protocol.rs` is only the gateway's SSE I/O loop; `crates/workflow-runtime/src/nodes/llm.rs` uses protocol-core's engine and accumulator instead of per-protocol encode/decode/fold code. `protocol-core` has no HTTP/transport dependency (`http` and `bytes` removed).
 - **Transport boundary** — `workflow-runtime` depends on its own ports (`UpstreamTransport`, `UpstreamBody`, `AsLaneTransport`, `TokenSink`) and has no hyper/axum/http/flate2 dependency. The gateway's `HyperTransport` adapter owns hyper request building, connection pooling, gzip response decoding, and SSE token-event formatting.
 - **Gateway boundaries** — gateway use cases live in `application/` (`publication.rs`, `run.rs`), the admin HTTP/SSE adapter lives in `admin/`, and `composition.rs` builds the shared upstream client/transport and injects it into both proxy and admin run paths (no per-request client construction). `state.rs` owns `AppState` and its runtime trait impls, breaking the `server ↔ proxy` module cycle; `server` only owns listener lifecycle, and `observability/` only holds metrics/tracing.
 - **Credential boundary** — publication snapshots and runtime `LaneEntry` carry only an opaque `credential_ref` (e.g. `env:OPENAI_API_KEY`), never a resolved bearer token. The gateway's injected `CredentialProvider` (`credentials.rs`, env-backed adapter wired in `main.rs`/composition) resolves the reference inside `HyperTransport` at the HTTP boundary, so secrets stay in outer adapters.
 
-**Test count (Phase 7): 52 control-plane integration tests (includes 17 catalog tests), 38 web tests. Full workspace: Rust 331 passing, clippy clean, fmt clean, tsc clean (web + control plane), production build clean.**
+**Test count (Phase 7): 56 control-plane tests (includes 17 catalog tests), 38 web tests. Full workspace: Rust 331 passing, clippy clean, fmt clean, tsc clean (web + control plane), production build clean.**
 
 **Phase 1 extension-core gaps FILLED** — Custom nodes now execute end-to-end: publish → gateway → worker RPC. Key changes: (1) `CustomConfig.kind` renamed to `ext_kind` on the wire to fix a serde collision with the `NodeConfig` tag, (2) validators run before the executor (fail-closed on validation error), (3) extension registry threaded through `compile_workflow_with_lanes` and `PublicationState`, (4) control plane collects distinct `ext_kind` values into `WireSnapshot.extensions` for observability. Test count: 311 Rust (+4: validator-before-executor, validator-fail-blocks, serde roundtrip, specs_snapshots), 51 control-plane (+3: extension collection).
 

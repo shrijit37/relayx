@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { freshDb } from "./helpers";
 import { reapStuckRuns, REAP_STALE_AFTER_MS } from "../src/domain/reaper";
+import { createPostgresRunReaper } from "../src/db/run-reaper";
 
 let db: Awaited<ReturnType<typeof freshDb>> | null = null;
 
@@ -63,7 +64,7 @@ test("reaps a stale running row as failed with a completed_at", async () => {
     startedAt: new Date(Date.now() - 10 * 60 * 1000),
   });
 
-  const n = await reapStuckRuns(pool);
+  const n = await reapStuckRuns(createPostgresRunReaper(pool));
   expect(n).toBe(1);
 
   const { rows } = await pool.query<{
@@ -83,7 +84,7 @@ test("leaves a fresh running row (under the threshold) untouched", async () => {
     startedAt: new Date(), // now — well under 5 minutes.
   });
 
-  const n = await reapStuckRuns(pool);
+  const n = await reapStuckRuns(createPostgresRunReaper(pool));
   expect(n).toBe(0);
 
   const { rows } = await pool.query<{ status: string }>(
@@ -109,7 +110,7 @@ test("never touches completed/failed/cancelled rows", async () => {
     startedAt: new Date(Date.now() - 30 * 60 * 1000),
   });
 
-  const n = await reapStuckRuns(pool);
+  const n = await reapStuckRuns(createPostgresRunReaper(pool));
   expect(n).toBe(1);
 
   const result = await pool.query<{ id: string; status: string }>(
@@ -130,7 +131,7 @@ test("respects a custom stale threshold", async () => {
     startedAt: new Date(Date.now() - 10 * 60 * 1000),
   });
 
-  const n = await reapStuckRuns(pool, 20 * 60 * 1000);
+  const n = await reapStuckRuns(createPostgresRunReaper(pool), 20 * 60 * 1000);
   expect(n).toBe(0);
 
   const { rows } = await pool.query<{ status: string }>(

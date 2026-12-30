@@ -6,72 +6,28 @@
  */
 
 import type { Pool } from "pg";
-import type { CredentialRef } from "../secrets";
+import type {
+  CredentialRef,
+  LaneRow,
+  ProviderRow,
+  PublicationRow,
+  RunRow,
+  WorkflowActiveRow,
+  WorkflowJson,
+  WorkflowRow,
+  WorkflowVersionRow,
+} from "../domain/types";
 
-// ── Domain types ───────────────────────────────────────────────────────
-
-export type WorkflowJson = Record<string, unknown>;
-
-export type WorkflowRow = {
-  id: string;
-  project_id: string;
-  name: string;
-  status: string;
-  created_at: string;
-  updated_at: string;
-};
-
-export type WorkflowVersionRow = {
-  id: string;
-  workflow_id: string;
-  version: number;
-  workflow_json: WorkflowJson;
-  plan_hash: string | null;
-  status: string;
-  created_at: string;
-};
-
-export type ProviderRow = {
-  id: string;
-  project_id: string;
-  name: string;
-  protocol: string;
-  base_url: string;
-  model: string;
-  created_at: string;
-  updated_at: string;
-};
-
-export type LaneRow = {
-  id: string;
-  project_id: string;
-  provider_id: string | null;
-  endpoint: string;
-  base_url: string;
-  egress: string;
-  policies: string[];
-  credential_ref: CredentialRef | null;
-  created_at: string;
-  updated_at: string;
-};
-
-export type PublicationRow = {
-  id: string;
-  workflow_id: string;
-  workflow_version: number;
-  plan_hash: string;
-  snapshot_version: number;
-  status: string;
-  error: string | null;
-  published_at: string;
-};
-
-export type WorkflowActiveRow = {
-  workflow_id: string;
-  workflow_version: number;
-  plan_hash: string;
-  snapshot_version: number;
-  updated_at: string;
+// Re-export the domain row types for adapter/test consumers.
+export type {
+  CredentialRef,
+  LaneRow,
+  ProviderRow,
+  PublicationRow,
+  WorkflowActiveRow,
+  WorkflowJson,
+  WorkflowRow,
+  WorkflowVersionRow,
 };
 
 // ── Helpers ────────────────────────────────────────────────────────────
@@ -87,6 +43,16 @@ const newId = (): string => crypto.randomUUID();
 // ── Workflows ──────────────────────────────────────────────────────────
 
 export const workflows = {
+  async list(pool: Pool): Promise<WorkflowRow[]> {
+    const { rows } = await pool.query<WorkflowRow>(
+      `SELECT w.*, (wa.workflow_id IS NOT NULL) AS is_active
+       FROM workflows w
+       LEFT JOIN workflow_active wa ON wa.workflow_id = w.id
+       ORDER BY w.created_at DESC`,
+    );
+    return rows;
+  },
+
   async create(
     pool: Pool,
     projectId: string,
@@ -306,19 +272,7 @@ export const lanes = {
 
 // ── Runs ────────────────────────────────────────────────────────────────
 
-export type RunRow = {
-  id: string;
-  workflow_id: string;
-  workflow_version: number;
-  snapshot_version: number;
-  plan_hash: string | null;
-  status: string;
-  input_body: unknown;
-  output: unknown;
-  error: string | null;
-  started_at: string;
-  completed_at: string | null;
-};
+export type { RunRow } from "../domain/types";
 
 export const runs = {
   async create(

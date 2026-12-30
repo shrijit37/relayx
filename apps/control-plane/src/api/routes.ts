@@ -1,9 +1,10 @@
 /**
  * Control-plane route wiring.
  *
- * API → service → repository → PostgreSQL. Routes are thin; the publish
- * service owns the pipeline. The only external caller is the frontend; the
- * only external receiver is the gateway admin API.
+ * HTTP adapters only: they validate request input, call an injected domain
+ * service / store port, and map results to Fastify responses. Composition
+ * (`src/composition.ts`) supplies the concrete adapters; this module never
+ * imports `pg` or the process environment.
  *
  * Route registrations are split by resource into `routes/`:
  * - `routes/health.ts` — health probes
@@ -14,13 +15,13 @@
 
 import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
-import type { Pool } from "pg";
-import * as repo from "../db/repositories";
-import {
-  createPublishService,
-  listActiveWorkflows,
-  nextSnapshotVersion,
-} from "../domain/publish";
+import type {
+  CatalogQueryStore,
+  LaneStore,
+  ProviderStore,
+  RunStore,
+} from "../domain/ports";
+import type { WorkflowService } from "../domain/workflow-service";
 import type { GatewayClient } from "../gateway/client";
 import { registerHealthRoutes } from "./routes/health";
 import { registerWorkflowRoutes } from "./routes/workflows";
@@ -29,37 +30,30 @@ import { registerLaneRoutes } from "./routes/lanes";
 import { registerRunRoutes } from "./routes/runs";
 import { registerCatalogRoutes } from "../models-dev/routes";
 
-export async function buildApp(opts: {
-  pool: Pool;
+export type AppServices = {
+  workflows: WorkflowService;
+  runs: RunStore;
+  providers: ProviderStore;
+  lanes: LaneStore;
+  catalog: CatalogQueryStore;
   gateway: GatewayClient;
-  defaultProjectId?: string;
-}): Promise<FastifyInstance> {
-  const { pool, gateway, defaultProjectId = "proj_default" } = opts;
+  defaultProjectId: string;
+};
 
-  // Seed the default project once so the API is usable out of the box
-  // (idempotent: ON CONFLICT DO NOTHING).
-  await pool.query(
-    "INSERT INTO projects (id, name) VALUES ($1, 'default') ON CONFLICT (id) DO NOTHING",
-    [defaultProjectId],
-  );
-
-  const publish = createPublishService({
-    pool,
-    getLane: (id) => repo.lanes.get(pool, id),
-    listActiveWorkflows: (except) => listActiveWorkflows(pool, except),
-    nextSnapshotVersion: () => nextSnapshotVersion(pool),
-    gateway,
-  });
-
+export async function buildApp(services: AppServices): Promise<FastifyInstance> {
   const app = Fastify({ logger: true });
   await app.register(cors, { origin: true });
 
-  registerHealthRoutes(app, gateway);
-  registerWorkflowRoutes(app, { pool, gateway, publish });
-  registerProviderRoutes(app, pool, defaultProjectId);
-  registerLaneRoutes(app, pool, defaultProjectId);
-  registerRunRoutes(app, pool);
-  registerCatalogRoutes(app, pool);
+  registerHealthRoutes(app, services.gateway);
+  registerWorkflowRoutes(app, {
+    workflows: services.workflows,
+    runs: services.runs,
+    gateway: services.gateway,
+  });
+  registerProviderRoutes(app, services.providers, services.defaultProjectId);
+  registerLaneRoutes(app, services.lanes, services.defaultProjectId);
+  registerRunRoutes(app, services.runs);
+  registerCatalogRoutes(app, services.catalog);
 
   return app;
 }

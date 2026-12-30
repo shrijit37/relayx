@@ -1,35 +1,29 @@
 /**
  * Workflow CRUD, validation, publish, rollback, and run routes.
+ *
+ * Transport adapter: parses HTTP input, calls the injected `WorkflowService`
+ * use cases, and maps discriminated results to status codes. Run streaming is
+ * a delivery concern and stays here; durable run records go through the
+ * `RunStore` port.
  */
 
 import type { FastifyInstance } from "fastify";
-import type { Pool } from "pg";
-import * as repo from "../../db/repositories";
-import { createPublishService } from "../../domain/publish";
+import type { RunStore } from "../../domain/ports";
+import type { WorkflowService } from "../../domain/workflow-service";
 import type { GatewayClient } from "../../gateway/client";
 import { createWorkflowSchema, publishSchema } from "../schemas";
-import { versionForJson } from "../utils/json-helpers";
 
 export type WorkflowDeps = {
-  pool: Pool;
+  workflows: WorkflowService;
+  runs: RunStore;
   gateway: GatewayClient;
-  publish: ReturnType<typeof createPublishService>;
 };
 
 export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps): void {
-  const { pool, gateway, publish } = deps;
+  const { workflows, runs, gateway } = deps;
 
   // ── Workflows CRUD ──────────────────────────────────────────────────
-  app.get("/workflows", async () =>
-    (
-      await pool.query(
-        `SELECT w.*, (wa.workflow_id IS NOT NULL) AS is_active
-         FROM workflows w
-         LEFT JOIN workflow_active wa ON wa.workflow_id = w.id
-         ORDER BY w.created_at DESC`,
-      )
-    ).rows,
-  );
+  app.get("/workflows", async () => workflows.list());
 
   app.post("/workflows", async (req, reply) => {
     const parsed = createWorkflowSchema.safeParse(req.body);
@@ -38,12 +32,12 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
     // (e.g. "production-gateway") so later GET/POST /workflows/:id match.
     // Without this, every publish creates an orphan UUID row (review #3).
     const id = parsed.data.id !== undefined ? parsed.data.id : undefined;
-    const wf = await repo.workflows.create(pool, parsed.data.project_id, parsed.data.name, id);
+    const wf = await workflows.create(parsed.data.project_id, parsed.data.name, id);
     return reply.code(201).send(wf);
   });
 
   app.get("/workflows/:id", async (req, reply) => {
-    const wf = await repo.workflows.get(pool, (req.params as { id: string }).id);
+    const wf = await workflows.get((req.params as { id: string }).id);
     if (!wf) return reply.code(404).send({ error: "workflow not found" });
     return wf;
   });
@@ -52,50 +46,36 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
     const { id } = req.params as { id: string };
     const body = req.body as { name?: string };
     if (!body.name) return reply.code(400).send({ error: "name required" });
-    const wf = await repo.workflows.update(pool, id, body.name);
+    const wf = await workflows.update(id, body.name);
     if (!wf) return reply.code(404).send({ error: "workflow not found" });
     return wf;
   });
 
   app.delete("/workflows/:id", async (req, reply) => {
-    const { id } = req.params as { id: string };
-    const wf = await repo.workflows.get(pool, id);
-    if (!wf) return reply.code(404).send({ error: "workflow not found" });
-    // Never delete an ACTIVE (Production) workflow — the gateway is serving
-    // its published snapshot. Deleting would leave a live-but-orphaned plan
-    // (review: delete guard). The authoritative active-pointer row is
-    // workflow_active (workflows.status is a denormalized auxiliary flag that
-    // publish doesn't reliably set). Deactivate/roll back first.
-    if (await repo.workflows.getActiveVersion(pool, id)) {
+    const result = await workflows.delete((req.params as { id: string }).id);
+    if (!result.ok) {
+      if (result.reason === "not_found") {
+        return reply.code(404).send({ error: "workflow not found" });
+      }
       return reply.code(409).send({
         error: "Cannot delete an active workflow. Roll back to deactivate it first.",
       });
     }
-    // Cascade deletes (ON DELETE CASCADE) remove versions, publications,
-    // the active pointer, and any run records. The gateway's in-memory
-    // snapshot may keep serving the plan until the next publish/rehydrate —
-    // the deleted workflow is no longer in workflow_active, so the next
-    // coherent bundle drops it (documented simple-delete behavior).
-    await repo.workflows.remove(pool, id);
     return reply.code(204).send();
   });
 
   app.get("/workflows/:id/versions", async (req, reply) => {
-    const { id } = req.params as { id: string };
-    if (!(await repo.workflows.get(pool, id)))
-      return reply.code(404).send({ error: "workflow not found" });
-    return repo.workflows.listVersions(pool, id);
+    const versions = await workflows.listVersions((req.params as { id: string }).id);
+    if (!versions) return reply.code(404).send({ error: "workflow not found" });
+    return versions;
   });
 
   app.post("/workflows/:id/versions", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const wf = await repo.workflows.get(pool, id);
-    if (!wf) return reply.code(404).send({ error: "workflow not found" });
     const body = (req.body ?? {}) as { workflow_json?: Record<string, unknown> };
-    // Atomic version allocation avoids the concurrent-publish race (D2).
-    const v = await repo.workflows.createNextVersion(pool, id, body.workflow_json ?? {});
-    if (wf.status !== "active") await repo.workflows.setStatus(pool, id, "draft");
-    return reply.code(201).send(v);
+    const version = await workflows.createVersion(id, body.workflow_json ?? {});
+    if (!version) return reply.code(404).send({ error: "workflow not found" });
+    return reply.code(201).send(version);
   });
 
   /** Validate + compile against the gateway without publishing. */
@@ -104,8 +84,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
     reply: import("fastify").FastifyReply,
   ) => {
     const { id } = req.params as { id: string };
-    const wf = await repo.workflows.get(pool, id);
-    if (!wf) return reply.code(404).send({ error: "workflow not found" });
     const body = (req.body ?? {}) as {
       workflow_json?: Record<string, unknown>;
       version?: number;
@@ -114,25 +92,21 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
     // Resolve the version whose stored JSON MATCHES the submitted content, so
     // the recorded plan_hash always belongs to the version it is stored under
     // (review #5). No match → refuse rather than hash mismatched content.
-    const version = body.version ?? (await versionForJson(pool, id, workflowJson));
-    if (version === null) {
-      return reply.code(400).send({
-        error: "no stored version matches the submitted workflow_json (create a version first)",
-      });
+    const result = await workflows.validateWorkflow({
+      workflowId: id,
+      workflowJson,
+      version: body.version,
+    });
+    if (!result.ok) {
+      if (result.reason === "not_found") {
+        return reply.code(404).send({ error: result.error });
+      }
+      return reply.code(400).send({ error: result.error });
     }
-    const wire = await publish.buildWire({ workflowId: id, workflowJson, version });
-    if ("error" in wire) return reply.code(400).send({ error: wire.error });
-    const result = await gateway.validate(wire);
-    if (!result.ok) return reply.code(400).send({ error: result.error });
-    const planHash =
-      result.workflows.find((w) => w.workflow_id === id)?.plan_hash ?? null;
-    await repo.workflows.updateVersionStatus(pool, id, version, "compiled", planHash);
-    // A validate/compile must NOT degrade an active parent (review #9).
-    if (wf.status !== "active") await repo.workflows.setStatus(pool, id, "compiled");
     return {
       status: "compiled",
       snapshot_version: result.snapshot_version,
-      plan_hash: planHash,
+      plan_hash: result.plan_hash,
       workflows: result.workflows,
     };
   };
@@ -142,27 +116,23 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
 
   app.post("/workflows/:id/publish", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const wf = await repo.workflows.get(pool, id);
-    if (!wf) return reply.code(404).send({ error: "workflow not found" });
     const parsed = publishSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.message });
-    const version =
-      parsed.data.version ?? (await versionForJson(pool, id, parsed.data.workflow_json));
-    if (version === null) {
-      return reply.code(400).send({
-        error: "no stored version matches the submitted workflow_json (create a version first)",
-      });
-    }
-    const result = await publish.publish({
+    const result = await workflows.publishWorkflow({
       workflowId: id,
-      version,
       workflowJson: parsed.data.workflow_json,
+      version: parsed.data.version,
     });
-    if (result.status === "error") return reply.code(400).send({ error: result.error });
+    if (!result.ok) {
+      if (result.reason === "not_found") {
+        return reply.code(404).send({ error: result.error });
+      }
+      return reply.code(400).send({ error: result.error });
+    }
     return {
       status: "published",
       workflow_id: id,
-      workflow_version: version,
+      workflow_version: result.workflow_version,
       snapshot_version: result.snapshot_version,
       plan_hash: result.plan_hash,
       published_at: result.published_at,
@@ -171,34 +141,19 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
 
   app.post("/workflows/:id/rollback", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const wf = await repo.workflows.get(pool, id);
-    if (!wf) return reply.code(404).send({ error: "workflow not found" });
-    const active = await repo.workflows.getActiveVersion(pool, id);
-    if (!active) return reply.code(409).send({ error: "no active version to roll back from" });
-    // Roll back only to a version that was genuinely validated/compiled
-    // (status), never to a raw draft that may carry a stale plan_hash from
-    // the COALESCE in updateVersionStatus (review D1).
-    const previous = (await repo.workflows.listVersions(pool, id))
-      .filter(
-        (v) =>
-          v.version < active.workflow_version &&
-          (v.status === "compiled" || v.status === "active" || v.status === "published") &&
-          Boolean(v.plan_hash),
-      )
-      .sort((a, b) => b.version - a.version)[0];
-    if (!previous)
-      return reply.code(409).send({ error: "no prior validated version to republish" });
-
-    // Rollback = publish a previous valid version (spec §18), never a mutation.
-    const result = await publish.publish({
-      workflowId: id,
-      version: previous.version,
-      workflowJson: previous.workflow_json,
-    });
-    if (result.status === "error") return reply.code(500).send({ error: result.error });
+    const result = await workflows.rollback(id);
+    if (!result.ok) {
+      if (result.reason === "not_found") {
+        return reply.code(404).send({ error: result.error });
+      }
+      if (result.reason === "no_active" || result.reason === "no_previous") {
+        return reply.code(409).send({ error: result.error });
+      }
+      return reply.code(500).send({ error: result.error });
+    }
     return {
       status: "rolled_back",
-      to_version: previous.version,
+      to_version: result.to_version,
       snapshot_version: result.snapshot_version,
       plan_hash: result.plan_hash,
     };
@@ -206,26 +161,28 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
 
   app.post("/workflows/:id/deactivate", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const wf = await repo.workflows.get(pool, id);
-    if (!wf) return reply.code(404).send({ error: "workflow not found" });
-    const active = await repo.workflows.getActiveVersion(pool, id);
-    if (!active) {
-      return reply.code(409).send({ error: "workflow is not active" });
+    const result = await workflows.deactivate(id);
+    if (!result.ok) {
+      if (result.reason === "not_found") {
+        return reply.code(404).send({ error: result.error });
+      }
+      if (result.reason === "not_active") {
+        return reply.code(409).send({ error: result.error });
+      }
+      return reply.code(500).send({ error: result.error });
     }
-    const result = await publish.deactivate({ workflowId: id });
-    if (result.status === "error") return reply.code(500).send({ error: result.error });
     return { status: "deactivated", workflow_id: id };
   });
 
   app.post("/workflows/:id/run", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const wf = await repo.workflows.get(pool, id);
+    const wf = await workflows.get(id);
     if (!wf) return reply.code(404).send({ error: "workflow not found" });
 
     // Run only ever executes the ACTIVE (published) version. A draft/dirty
     // canvas is never silently published or exec'd (§11). The ACTIVE check is
     // the authoritative backend gate, not a frontend invention.
-    const active = await repo.workflows.getActiveVersion(pool, id);
+    const active = await workflows.getActiveVersion(id);
     if (!active) {
       return reply
         .code(409)
@@ -247,8 +204,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
         // this failure leaves NO trace, contradicting the non-stream path's
         // "a failed run still appears in run history" contract.
         const message = e instanceof Error ? e.message : String(e);
-        const failedRow = await repo.runs
-          .create(pool, {
+        const failedRow = await runs
+          .create({
             workflow_id: id,
             workflow_version: active.workflow_version,
             snapshot_version: active.snapshot_version,
@@ -257,8 +214,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
           })
           .catch(() => null);
         if (failedRow) {
-          await repo.runs
-            .update(pool, failedRow.id, {
+          await runs
+            .update(failedRow.id, {
               status: "failed",
               error: message,
               completed_at: new Date().toISOString(),
@@ -274,8 +231,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
         // The gateway accepted the stream but returned no body — a
         // protocol-level failure. Create + finalize a run record so this
         // execution doesn't silently vanish from history.
-        const emptyRow = await repo.runs
-          .create(pool, {
+        const emptyRow = await runs
+          .create({
             workflow_id: id,
             workflow_version: active.workflow_version,
             snapshot_version: active.snapshot_version,
@@ -284,8 +241,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
           })
           .catch(() => null);
         if (emptyRow) {
-          await repo.runs
-            .update(pool, emptyRow.id, {
+          await runs
+            .update(emptyRow.id, {
               status: "failed",
               error: "gateway returned an empty stream",
               completed_at: new Date().toISOString(),
@@ -311,8 +268,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
       // so a DB failure can't orphan the gateway stream with no HTTP response
       // to point at (review: orphaned stream). `runRow` may be null on DB
       // failure; the pump then skips the finalizing UPDATE.
-      const runRow = await repo.runs
-        .create(pool, {
+      const runRow = await runs
+        .create({
           workflow_id: id,
           workflow_version: active.workflow_version,
           snapshot_version: active.snapshot_version,
@@ -415,14 +372,14 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
             if (!runRow) {
               /* no row to finalize (creation failed) */
             } else if (sawError) {
-              await repo.runs.update(pool, runRow.id, { status: "failed", error: "stream error", completed_at: completedAt });
+              await runs.update(runRow.id, { status: "failed", error: "stream error", completed_at: completedAt });
             } else if (sawDone) {
-              await repo.runs.update(pool, runRow.id, { status: "completed", completed_at: completedAt });
+              await runs.update(runRow.id, { status: "completed", completed_at: completedAt });
             } else if (reply.raw.destroyed) {
-              await repo.runs.update(pool, runRow.id, { status: "cancelled", completed_at: completedAt });
+              await runs.update(runRow.id, { status: "cancelled", completed_at: completedAt });
             } else {
               // Stream ended cleanly without a terminal event (gateway close).
-              await repo.runs.update(pool, runRow.id, { status: "failed", error: "stream ended without terminal event", completed_at: completedAt });
+              await runs.update(runRow.id, { status: "failed", error: "stream ended without terminal event", completed_at: completedAt });
             }
           } catch {
             /* run history is best-effort; the stream already succeeded */
@@ -449,8 +406,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
     // before the response makes run history deterministic (a fire-and-forget
     // update could race the client's follow-up GET /runs and show a stale
     // 'running' row). A failure in either path is non-fatal.
-    const runRow = await repo.runs
-      .create(pool, {
+    const runRow = await runs
+      .create({
         workflow_id: id,
         workflow_version: active.workflow_version,
         snapshot_version: active.snapshot_version,
@@ -468,8 +425,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
       // typed `!result.ok` path below.
       const message = e instanceof Error ? e.message : String(e);
       if (runRow) {
-        await repo.runs
-          .update(pool, runRow.id, {
+        await runs
+          .update(runRow.id, {
             status: "failed",
             error: message,
             completed_at: new Date().toISOString(),
@@ -487,8 +444,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
     const completedAt = new Date().toISOString();
     if (!result.ok) {
       if (runRow) {
-        await repo.runs
-          .update(pool, runRow.id, {
+        await runs
+          .update(runRow.id, {
             status: "failed",
             error: result.error,
             completed_at: completedAt,
@@ -501,8 +458,8 @@ export function registerWorkflowRoutes(app: FastifyInstance, deps: WorkflowDeps)
     }
 
     if (runRow) {
-      await repo.runs
-        .update(pool, runRow.id, {
+      await runs
+        .update(runRow.id, {
           status: "completed",
           output: result.output,
           completed_at: completedAt,

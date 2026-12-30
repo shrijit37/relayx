@@ -277,7 +277,10 @@ describe("extension collection", () => {
         revision: "target" as const,
       },
     ];
-    const result = await buildCoherentWireNoVersion(flows, async () => null);
+    const result = await buildCoherentWireNoVersion(
+      flows,
+      async () => null,
+    );
     if ("error" in result) throw new Error(result.error);
     expect(result.extensions).toBeDefined();
     expect(result.extensions!.length).toBe(1);
