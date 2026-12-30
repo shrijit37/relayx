@@ -23,8 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mock_upstream::{MockConfig, MockMode, spawn_mock};
+use relay_gateway::application::publication::{
+    PublicationState, WireLane, WireSnapshot, WireWorkflow,
+};
 use relay_gateway::lanes::HyperPoolBuilder;
-use relay_gateway::observability::{PublicationState, WireLane, WireSnapshot, WireWorkflow};
 use relay_gateway::server::GatewayServer;
 use test_harness::{free_port, post_hyper};
 use workflow_runtime::InMemoryPublisher;

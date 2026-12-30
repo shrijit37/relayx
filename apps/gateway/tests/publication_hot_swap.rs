@@ -11,8 +11,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use relay_gateway::application::publication::{PublicationState, WireSnapshot, WireWorkflow};
 use relay_gateway::lanes::HyperPoolBuilder;
-use relay_gateway::observability::{PublicationState, WireSnapshot, WireWorkflow};
 use relay_gateway::server::GatewayServer;
 use test_harness::post_hyper;
 use workflow_runtime::context::{LaneEntry, LaneRegistry};
@@ -270,7 +270,7 @@ async fn published_lanes_carry_resolved_authorization() {
             version: 1,
             lanes: std::collections::HashMap::from([(
                 "lane-a".into(),
-                relay_gateway::observability::WireLane {
+                relay_gateway::application::publication::WireLane {
                     base_url: "http://127.0.0.1:9001".into(),
                     authorization: Some("Bearer sk-test-123".into()),
                 },
@@ -308,7 +308,7 @@ async fn published_lanes_carry_resolved_authorization() {
             version: 1,
             lanes: std::collections::HashMap::from([(
                 "lane-a".into(),
-                relay_gateway::observability::WireLane {
+                relay_gateway::application::publication::WireLane {
                     base_url: "http://127.0.0.1:9001".into(),
                     authorization: None,
                 },

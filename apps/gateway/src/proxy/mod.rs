@@ -12,39 +12,8 @@ use http_body_util::BodyExt;
 use tokio_stream::Stream;
 
 use crate::errors::GatewayError;
-use crate::server::AppState;
+use crate::state::AppState;
 use crate::transport;
-use workflow_runtime::RuntimeSnapshot;
-
-/// Extension: read the current published runtime snapshot.
-///
-/// `publication` is the active snapshot store; None when the deployment is a
-/// pure proxy (no workflow execution).
-pub trait CurrentSnapshot {
-    fn current_snapshot(&self) -> Option<Arc<RuntimeSnapshot>>;
-}
-
-impl CurrentSnapshot for AppState {
-    fn current_snapshot(&self) -> Option<Arc<RuntimeSnapshot>> {
-        self.publication.as_ref().and_then(|p| p.snapshot())
-    }
-}
-
-/// Extension: per-lane transport for a lane name.
-///
-/// The data plane knows which pool belongs to which lane; the runtime calls
-/// this through `ExecutionContext::lane_transports` (via `AsLaneTransport`).
-impl workflow_runtime::AsLaneTransport for AppState {
-    fn transport_for_lane(
-        &self,
-        lane_id: &str,
-    ) -> Option<Arc<dyn workflow_runtime::UpstreamTransport>> {
-        let pools = self.publication.as_ref()?.pools();
-        pools
-            .get(lane_id)
-            .map(|snapshot| snapshot.transport.clone())
-    }
-}
 
 /// A stream wrapper that enforces a per-frame timeout.
 ///
@@ -511,16 +480,13 @@ async fn workflow_route_request(
         .as_ref()
         .and_then(|p| p.current_extensions());
 
-    let transport: Arc<dyn workflow_runtime::UpstreamTransport> =
-        Arc::new(crate::upstream::HyperTransport::new(state.client.clone()));
-
     crate::execution::execute_workflow(
         &snapshot,
         plan,
         body_bytes,
         workflow_id,
         request_id,
-        transport,
+        state.transport.clone(),
         Some(state.clone()),
         deadline,
         None,
