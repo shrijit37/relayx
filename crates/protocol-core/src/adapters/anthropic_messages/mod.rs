@@ -743,6 +743,131 @@ pub fn encode_stream_event(
     }
 }
 
+impl MessagesStreamEvent {
+    /// SSE `event:` field name for this wire event.
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            MessagesStreamEvent::MessageStart { .. } => "message_start",
+            MessagesStreamEvent::ContentBlockStart { .. } => "content_block_start",
+            MessagesStreamEvent::ContentBlockDelta { .. } => "content_block_delta",
+            MessagesStreamEvent::ContentBlockStop { .. } => "content_block_stop",
+            MessagesStreamEvent::MessageDelta { .. } => "message_delta",
+            MessagesStreamEvent::MessageStop => "message_stop",
+            MessagesStreamEvent::Ping => "ping",
+            MessagesStreamEvent::Error { .. } => "error",
+        }
+    }
+}
+
+/// Serialize one canonical stream event as an Anthropic SSE frame.
+pub fn encode_stream_sse(
+    event: &CanonicalStreamEvent,
+    response_id: &str,
+    model: &str,
+) -> Option<Vec<u8>> {
+    let wire = encode_stream_event(event, response_id, model)
+        .ok()
+        .flatten()?;
+    let event_type = wire.event_type();
+    let json = serde_json::to_string(&wire).ok()?;
+    Some(crate::sse::format_sse_event(&json, Some(event_type)))
+}
+
+/// Decode one raw SSE data payload from an Anthropic Messages stream.
+///
+/// Malformed or unknown events yield an empty vector so a single bad frame
+/// does not abort the stream.
+pub fn decode_stream_event(data: &str) -> Vec<CanonicalStreamEvent> {
+    let event: MessagesStreamEvent = match serde_json::from_str(data) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+    vec![to_canonical_stream_event(event)]
+}
+
+fn to_canonical_stream_event(event: MessagesStreamEvent) -> CanonicalStreamEvent {
+    match event {
+        MessagesStreamEvent::MessageStart { message } => {
+            let role = match message.role.as_str() {
+                "user" => Role::User,
+                _ => Role::Assistant,
+            };
+            CanonicalStreamEvent::MessageStart {
+                message: StreamMessageInfo {
+                    id: message.id,
+                    model: message.model,
+                    role,
+                },
+            }
+        }
+        MessagesStreamEvent::ContentBlockStart {
+            index,
+            content_block,
+        } => {
+            let content_block = match content_block {
+                MessagesResponseBlock::Text { text } => ContentBlock::Text(TextContent { text }),
+                MessagesResponseBlock::ToolUse { id, name, input } => {
+                    ContentBlock::ToolUse(ToolUseBlock { id, name, input })
+                }
+                MessagesResponseBlock::Thinking {
+                    thinking,
+                    signature,
+                } => ContentBlock::Reasoning(ReasoningContent {
+                    thinking,
+                    signature,
+                }),
+            };
+            CanonicalStreamEvent::ContentBlockStart {
+                index,
+                content_block,
+            }
+        }
+        MessagesStreamEvent::ContentBlockDelta { index, delta } => match delta {
+            MessagesDelta::TextDelta { text } => CanonicalStreamEvent::TextDelta { index, text },
+            MessagesDelta::ThinkingDelta { thinking } => {
+                CanonicalStreamEvent::ReasoningDelta { index, thinking }
+            }
+            MessagesDelta::SignatureDelta { signature } => {
+                CanonicalStreamEvent::ReasoningSignature { index, signature }
+            }
+            MessagesDelta::InputJsonDelta { partial_json } => CanonicalStreamEvent::ToolCallDelta {
+                index,
+                tool_use_id: None,
+                name: None,
+                input_json_delta: Some(partial_json),
+            },
+        },
+        MessagesStreamEvent::ContentBlockStop { index } => {
+            CanonicalStreamEvent::ContentBlockStop { index }
+        }
+        MessagesStreamEvent::MessageDelta { delta, usage } => {
+            let stop_reason = delta.stop_reason.as_deref().map(|r| match r {
+                "end_turn" => FinishReason::Stop,
+                "stop_sequence" => FinishReason::StopSequence,
+                "max_tokens" => FinishReason::Length,
+                "tool_use" => FinishReason::ToolCalls,
+                other => FinishReason::Other(other.to_owned()),
+            });
+            CanonicalStreamEvent::MessageDelta {
+                stop_reason,
+                usage: Some(Usage {
+                    input_tokens: Some(usage.input_tokens),
+                    output_tokens: Some(usage.output_tokens),
+                    total_tokens: Some(usage.input_tokens.saturating_add(usage.output_tokens)),
+                    cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                    cache_read_input_tokens: usage.cache_read_input_tokens,
+                }),
+            }
+        }
+        MessagesStreamEvent::MessageStop => CanonicalStreamEvent::MessageStop,
+        MessagesStreamEvent::Ping => CanonicalStreamEvent::Ping,
+        MessagesStreamEvent::Error { error } => CanonicalStreamEvent::Error {
+            message: error.message,
+            code: Some(error.error_type),
+        },
+    }
+}
+
 /// Map a canonical finish reason to an Anthropic stop reason.
 fn encode_stop_reason(reason: &FinishReason) -> String {
     match reason {

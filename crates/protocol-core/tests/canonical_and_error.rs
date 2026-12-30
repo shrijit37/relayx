@@ -225,71 +225,6 @@ fn test_loss_policy_variants() {
 // ─── Error module tests ──────────────────────────────────────────────────────
 
 #[test]
-fn test_error_status_codes() {
-    let cases = vec![
-        (
-            ProtocolEngineError::UnsupportedProtocol {
-                protocol: "test".into(),
-            },
-            400,
-        ),
-        (
-            ProtocolEngineError::InvalidPayload {
-                message: "bad".into(),
-            },
-            400,
-        ),
-        (
-            ProtocolEngineError::UnsupportedFeature {
-                feature: "x".into(),
-                reason: "y".into(),
-            },
-            501,
-        ),
-        (
-            ProtocolEngineError::InvalidStreamEvent {
-                message: "bad".into(),
-            },
-            502,
-        ),
-        (
-            ProtocolEngineError::TranslationFailure {
-                message: "fail".into(),
-            },
-            502,
-        ),
-        (
-            ProtocolEngineError::LossyTranslation {
-                feature: "x".into(),
-                reason: "y".into(),
-                policy: LossPolicy::Reject,
-            },
-            400,
-        ),
-        (
-            ProtocolEngineError::LossyTranslation {
-                feature: "x".into(),
-                reason: "y".into(),
-                policy: LossPolicy::Warn,
-            },
-            200,
-        ),
-        (
-            ProtocolEngineError::ProviderError {
-                message: "upstream".into(),
-            },
-            502,
-        ),
-        (ProtocolEngineError::Internal("bug".into()), 500),
-    ];
-
-    for (error, expected_status) in cases {
-        let status = error.status_code();
-        assert_eq!(status.as_u16(), expected_status, "for error: {error}");
-    }
-}
-
-#[test]
 fn test_error_categories() {
     let cases = vec![
         (
@@ -335,25 +270,6 @@ fn test_error_categories() {
     for (error, expected_category) in cases {
         assert_eq!(error.category(), expected_category, "for error: {error}");
     }
-}
-
-#[test]
-fn test_error_json_body() {
-    let error = ProtocolEngineError::InvalidPayload {
-        message: "bad input".into(),
-    };
-    let body = error.to_json_body();
-    let parsed: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(e) => panic!("expected success: {e:?}"),
-    };
-    assert_eq!(parsed["error"]["type"], "invalid_payload");
-    let message = match parsed["error"]["message"].as_str() {
-        Some(s) => s,
-        None => panic!("expected message string"),
-    };
-    assert!(message.contains("bad input"));
-    assert_eq!(parsed["error"]["status"], 400);
 }
 
 // ─── Protocol Display tests ──────────────────────────────────────────────────

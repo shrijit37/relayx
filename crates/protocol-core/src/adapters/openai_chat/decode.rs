@@ -3,7 +3,10 @@
 use crate::canonical::*;
 use crate::error::ProtocolEngineError;
 
-use super::wire::{ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatToolChoice};
+use super::wire::{
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    ChatToolChoice, ChatUsage,
+};
 
 /// Decode an OpenAI Chat Completions request into a canonical request.
 pub fn decode_request(req: ChatCompletionRequest) -> Result<CanonicalRequest, ProtocolEngineError> {
@@ -87,23 +90,12 @@ pub fn decode_response(
         }
     }
 
-    let finish_reason = resp.choices.first().and_then(|c| {
-        c.finish_reason.as_ref().map(|r| match r.as_str() {
-            "stop" => FinishReason::Stop,
-            "length" => FinishReason::Length,
-            "tool_calls" => FinishReason::ToolCalls,
-            "content_filter" => FinishReason::ContentFilter,
-            other => FinishReason::Other(other.to_owned()),
-        })
-    });
+    let finish_reason = resp
+        .choices
+        .first()
+        .and_then(|c| c.finish_reason.as_ref().map(|r| finish_reason_from_chat(r)));
 
-    let usage = resp.usage.as_ref().map(|u| Usage {
-        input_tokens: Some(u.prompt_tokens),
-        output_tokens: Some(u.completion_tokens),
-        total_tokens: Some(u.total_tokens),
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: None,
-    });
+    let usage = resp.usage.as_ref().map(usage_from_chat);
 
     Ok(CanonicalResponse {
         id: resp.id.clone(),
@@ -113,6 +105,93 @@ pub fn decode_response(
         usage,
         extensions: ProviderExtensions::default(),
     })
+}
+
+/// Decode one raw SSE data payload from an OpenAI Chat stream.
+///
+/// Returns an empty vector for non-JSON keep-alive events instead of failing
+/// the whole stream. `[DONE]` maps to [`CanonicalStreamEvent::MessageStop`].
+pub fn decode_stream_event(data: &str) -> Vec<CanonicalStreamEvent> {
+    if data.trim() == "[DONE]" {
+        return vec![CanonicalStreamEvent::MessageStop];
+    }
+    let chunk: ChatCompletionChunk = match serde_json::from_str(data) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut events = Vec::new();
+    let Some(choice) = chunk.choices.first() else {
+        if let Some(usage) = chunk.usage.as_ref() {
+            events.push(CanonicalStreamEvent::Usage {
+                usage: usage_from_chat(usage),
+            });
+        }
+        return events;
+    };
+
+    let delta = &choice.delta;
+    if delta.role.is_some() {
+        events.push(CanonicalStreamEvent::MessageStart {
+            message: StreamMessageInfo {
+                id: chunk.id.clone(),
+                model: chunk.model.clone(),
+                role: Role::Assistant,
+            },
+        });
+    }
+    if let Some(text) = &delta.content
+        && !text.is_empty()
+    {
+        events.push(CanonicalStreamEvent::TextDelta {
+            index: choice.index as usize,
+            text: text.clone(),
+        });
+    }
+    if let Some(tool_calls) = &delta.tool_calls {
+        for tc in tool_calls {
+            events.push(CanonicalStreamEvent::ToolCallDelta {
+                index: tc.index as usize,
+                tool_use_id: tc.id.clone(),
+                name: tc.function.as_ref().and_then(|f| f.name.clone()),
+                input_json_delta: tc.function.as_ref().and_then(|f| f.arguments.clone()),
+            });
+        }
+    }
+    if let Some(reason) = &choice.finish_reason {
+        let usage = chunk.usage.as_ref().map(usage_from_chat);
+        events.push(CanonicalStreamEvent::MessageDelta {
+            stop_reason: Some(finish_reason_from_chat(reason)),
+            usage,
+        });
+    } else if let Some(usage) = chunk.usage.as_ref() {
+        events.push(CanonicalStreamEvent::Usage {
+            usage: usage_from_chat(usage),
+        });
+    }
+    events
+}
+
+/// Map an OpenAI Chat finish_reason string to a canonical finish reason.
+fn finish_reason_from_chat(reason: &str) -> FinishReason {
+    match reason {
+        "stop" => FinishReason::Stop,
+        "length" => FinishReason::Length,
+        "tool_calls" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        other => FinishReason::Other(other.to_owned()),
+    }
+}
+
+/// Convert OpenAI Chat usage into canonical usage.
+fn usage_from_chat(u: &ChatUsage) -> Usage {
+    Usage {
+        input_tokens: Some(u.prompt_tokens),
+        output_tokens: Some(u.completion_tokens),
+        total_tokens: Some(u.total_tokens),
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: None,
+    }
 }
 
 // ─── Internal helpers ────────────────────────────────────────────────────────

@@ -1,12 +1,8 @@
 //! Protocol-core error types.
 //!
-//! Typed errors for the protocol engine. Each variant maps to an HTTP status
-//! code and provides structured information for clients and logging.
-//!
-//! The `IntoResponse` implementation lives in the gateway crate to keep
-//! protocol-core free of axum/metrics dependencies.
+//! Typed errors for the protocol engine. The gateway owns HTTP status and
+//! response-body mapping so protocol-core stays transport-agnostic.
 
-use http::StatusCode;
 use thiserror::Error;
 
 use crate::canonical::LossPolicy;
@@ -52,24 +48,6 @@ pub enum ProtocolEngineError {
 }
 
 impl ProtocolEngineError {
-    /// HTTP status code for this error.
-    pub fn status_code(&self) -> StatusCode {
-        match self {
-            ProtocolEngineError::UnsupportedProtocol { .. } => StatusCode::BAD_REQUEST,
-            ProtocolEngineError::InvalidPayload { .. } => StatusCode::BAD_REQUEST,
-            ProtocolEngineError::UnsupportedFeature { .. } => StatusCode::NOT_IMPLEMENTED,
-            ProtocolEngineError::InvalidStreamEvent { .. } => StatusCode::BAD_GATEWAY,
-            ProtocolEngineError::TranslationFailure { .. } => StatusCode::BAD_GATEWAY,
-            ProtocolEngineError::LossyTranslation {
-                policy: LossPolicy::Reject,
-                ..
-            } => StatusCode::BAD_REQUEST,
-            ProtocolEngineError::LossyTranslation { .. } => StatusCode::OK,
-            ProtocolEngineError::ProviderError { .. } => StatusCode::BAD_GATEWAY,
-            ProtocolEngineError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-
     /// Classification for metrics labels.
     pub fn category(&self) -> &'static str {
         match self {
@@ -82,49 +60,5 @@ impl ProtocolEngineError {
             ProtocolEngineError::ProviderError { .. } => "provider_error",
             ProtocolEngineError::Internal(_) => "internal",
         }
-    }
-}
-
-/// JSON error response body for protocol errors.
-#[derive(serde::Serialize)]
-pub struct ProtocolErrorResponse {
-    pub error: ProtocolErrorBody,
-}
-
-#[derive(serde::Serialize)]
-pub struct ProtocolErrorBody {
-    #[serde(rename = "type")]
-    pub error_type: String,
-    pub message: String,
-    pub status: u16,
-}
-
-impl ProtocolEngineError {
-    /// Build a JSON response body for this error.
-    pub fn to_json_body(&self) -> String {
-        let status = self.status_code();
-        let error_type = match self {
-            ProtocolEngineError::UnsupportedProtocol { .. } => "unsupported_protocol",
-            ProtocolEngineError::InvalidPayload { .. } => "invalid_payload",
-            ProtocolEngineError::UnsupportedFeature { .. } => "unsupported_feature",
-            ProtocolEngineError::InvalidStreamEvent { .. } => "invalid_stream_event",
-            ProtocolEngineError::TranslationFailure { .. } => "translation_failure",
-            ProtocolEngineError::LossyTranslation { .. } => "lossy_translation",
-            ProtocolEngineError::ProviderError { .. } => "provider_error",
-            ProtocolEngineError::Internal(_) => "internal",
-        };
-
-        let body = ProtocolErrorResponse {
-            error: ProtocolErrorBody {
-                error_type: error_type.into(),
-                message: self.to_string(),
-                status: status.as_u16(),
-            },
-        };
-
-        serde_json::to_string(&body).unwrap_or_else(|_| {
-            r#"{"error":{"type":"internal","message":"failed to serialize error response","status":500}}"#
-                .into()
-        })
     }
 }

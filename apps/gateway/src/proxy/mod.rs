@@ -276,7 +276,7 @@ async fn translate_proxy_request(
         let mut u = lane_url.clone();
         // Use the target protocol's canonical upstream path, not the
         // client's original path (which is specific to the source protocol).
-        let target_path = crate::config::protocol_upstream_path(engine.target_protocol());
+        let target_path = engine.target_protocol().upstream_path();
         u.set_path(target_path);
         u
     };
@@ -325,8 +325,11 @@ async fn translate_proxy_request(
 
     // ── Translate response ───────────────────────────────────────────────────
     if is_stream {
-        let response_body =
-            engine.stream_response(Body::new(upstream_response.into_body()), lane.frame_timeout)?;
+        let response_body = crate::protocol::stream_response(
+            engine,
+            Body::new(upstream_response.into_body()),
+            lane.frame_timeout,
+        )?;
 
         axum::response::Response::builder()
             .status(status)

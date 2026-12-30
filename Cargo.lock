@@ -1207,9 +1207,7 @@ name = "protocol-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "criterion",
- "http",
  "proptest",
  "serde",
  "serde_json",

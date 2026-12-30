@@ -16,5 +16,7 @@
 
 pub mod adapters;
 pub mod canonical;
+pub mod engine;
 pub mod error;
 pub mod sse;
+pub mod streaming;
